@@ -32,7 +32,7 @@ entity gba_gpu is
       pixel_out_x          : out   integer range 0 to 239;
       pixel_out_y          : out   integer range 0 to 159;
       pixel_out_addr       : out   integer range 0 to 38399;
-      pixel_out_data       : out   std_logic_vector(17 downto 0);
+      pixel_out_data       : out   std_logic_vector(14 downto 0);
       pixel_out_we         : out   std_logic := '0';
       render_stall         : out   std_logic := '0';
 
@@ -201,23 +201,19 @@ begin
       PALETTE_OAM_we         => PALETTE_OAM_we     
    ); 
 
-   igba_gpu_colorshade : entity work.gba_gpu_colorshade
-   port map
-   (
-      clk100         => clk100,
-      shade_mode     => shade_mode,
-      pixel_in_x     => pixel_x,
-      pixel_in_2x    => 0,
-      pixel_in_y     => pixel_y,
-      pixel_in_addr  => pixel_addr,
-      pixel_in_data  => pixel_data,
-      pixel_in_we    => pixel_we,
-      pixel_out_x    => pixel_out_x,
-      pixel_out_2x   => open,
-      pixel_out_y    => pixel_out_y,
-      pixel_out_addr => pixel_out_addr,
-      pixel_out_data => pixel_out_data,
-      pixel_out_we   => pixel_out_we
-   );
+   -- Color correction (gba_gpu_colorshade) now runs on the video output side
+   -- (video_adapter.sv), after the framebuffer. The framebuffer stores the raw
+   -- 15-bit GBA color, which needs far fewer block RAMs than 18-bit
+   -- corrected color. One register stage keeps the write path timing as before.
+   process (clk100)
+   begin
+      if rising_edge(clk100) then
+         pixel_out_x    <= pixel_x;
+         pixel_out_y    <= pixel_y;
+         pixel_out_addr <= pixel_addr;
+         pixel_out_data <= pixel_data;
+         pixel_out_we   <= pixel_we;
+      end if;
+   end process;
 
 end architecture;

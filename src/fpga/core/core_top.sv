@@ -1527,6 +1527,10 @@ synch_3 ff_video_stable_sync(ff_video_stable, ff_video_stable_s, clk_sys);
 wire [2:0] color_mode_s;
 synch_3 #(.WIDTH(3)) color_mode_sync(color_mode, color_mode_s, clk_sys);
 
+// Color correction runs in the video clock domain (see video_adapter.sv)
+wire [2:0] color_mode_vid;
+synch_3 #(.WIDTH(3)) color_mode_vid_sync(color_mode, color_mode_vid, clk_vid);
+
 // ============================================================
 // Section 4: Video Output — framebuffer + raster scan
 // ============================================================
@@ -1537,7 +1541,7 @@ assign video_rgb_clock_90 = clk_vid_90;
 
 // Pixel interface — driven by gba_top
 wire [15:0] pixel_out_addr;
-wire [17:0] pixel_out_data;
+wire [14:0] pixel_out_data;
 wire        pixel_out_we;
 
 video_adapter video_out (
@@ -1548,6 +1552,7 @@ video_adapter video_out (
     .pixel_addr ( pixel_out_addr ),
     .pixel_data ( pixel_out_data ),
     .pixel_we   ( pixel_out_we ),
+    .shade_mode ( color_mode_vid ),
 
     .video_rgb  ( video_rgb ),
     .video_de   ( video_de ),

@@ -124,7 +124,7 @@ entity gba_top is
       pixel_out_x           : buffer integer range 0 to 239;
       pixel_out_y           : buffer integer range 0 to 159;
       pixel_out_addr        : buffer integer range 0 to 38399;       -- address for framebuffer 
-      pixel_out_data        : buffer std_logic_vector(17 downto 0);  -- RGB data for framebuffer 
+      pixel_out_data        : buffer std_logic_vector(14 downto 0);  -- raw 15-bit GBA color for framebuffer 
       pixel_out_we          : buffer std_logic;                      -- new pixel for framebuffer
       -- sound                             
       sound_out_left        : out    std_logic_vector(15 downto 0) := (others => '0');
