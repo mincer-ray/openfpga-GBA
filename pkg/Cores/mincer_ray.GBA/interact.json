@@ -67,6 +67,26 @@
         ]
       },
       {
+        "name": "Fast Forward Audio",
+        "id": 21,
+        "type": "list",
+        "enabled": true,
+        "address": "0x94",
+        "persist": true,
+        "writeonly": true,
+        "defaultval": 0,
+        "options": [
+          {
+            "name": "Off",
+            "value": 0
+          },
+          {
+            "name": "On",
+            "value": 1
+          }
+        ]
+      },
+      {
         "name": "Button Turbo",
         "id": 25,
         "type": "list",
@@ -87,46 +107,6 @@
           {
             "name": "Turbo B Button",
             "value": 2
-          }
-        ]
-      },
-      {
-        "name": "Fast Forward Render",
-        "id": 26,
-        "type": "list",
-        "enabled": true,
-        "address": "0x8C",
-        "persist": true,
-        "writeonly": true,
-        "defaultval": 1,
-        "options": [
-          {
-            "name": "Fastest",
-            "value": 0
-          },
-          {
-            "name": "Stable",
-            "value": 1
-          }
-        ]
-      },
-      {
-        "name": "Force Quirk (Dangerous)",
-        "id": 30,
-        "type": "list",
-        "enabled": true,
-        "address": "0x84",
-        "persist": true,
-        "writeonly": true,
-        "defaultval": 0,
-        "options": [
-          {
-            "name": "Off",
-            "value": 0
-          },
-          {
-            "name": "On",
-            "value": 1
           }
         ]
       }

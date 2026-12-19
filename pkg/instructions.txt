@@ -1,5 +1,9 @@
-Copy the 3 folders (Cores/, Platforms/, Assets/) to the root of your Analogue Pocket SD card.
+Back up your saves and quit any sleeping game before updating. Memories from
+the previous state format cannot be loaded by this core. Use an in-game save.
 
-Note: macOS Finder replaces folders instead of merging them so do it all manually and be careful.
+Merge Cores/, Platforms/ and Assets/ into the root of the Pocket SD card.
+On macOS, take care to preserve the existing contents of those folders.
+Place your ROMs and gba_bios.bin in /Assets/gba/common/.
 
-Place your ROMs and gba_bios.bin in /Assets/gba/common/
+Play Cartridge is experimental. Saves go directly to the cartridge in this
+mode. Keep the cartridge inserted during play, sleep and wake.

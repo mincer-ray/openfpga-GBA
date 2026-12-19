@@ -5,20 +5,21 @@ use IEEE.numeric_std.all;
 library MEM;
 
 use work.pProc_bus_gba.all;
+use work.pReg_savestates.all;
 
 entity gba_savestates is
    generic
    (
-      Softmap_GBA_WRam_ADDR    : integer; -- count:   65536  -- 256 Kbyte Data for GBA WRam Large
       Softmap_GBA_FLASH_ADDR   : integer; -- count:  131072  -- 128/512 Kbyte Data for GBA Flash
       Softmap_GBA_EEPROM_ADDR  : integer; -- count:    8192  -- 8/32 Kbyte Data for GBA EEProm 
       is_simu                  : std_logic := '0'
    );
    port 
    (
-      clk100                 : in     std_logic;  
+      clk                    : in     std_logic;  
       gb_on                  : in     std_logic;
       reset                  : out    std_logic := '0';
+      register_reset         : out    std_logic := '0';
 
       load_done              : out    std_logic := '0';
       
@@ -27,16 +28,18 @@ entity gba_savestates is
       load                   : in     std_logic;
       savestate_address      : in     integer;
       savestate_busy         : out    std_logic;
-
-      cpu_jump               : in     std_logic;
       
-      internal_bus_out       : inout  proc_bus_gb_type := ((others => 'Z'), (others => 'Z'), (others => 'Z'), 'Z', 'Z', 'Z', "ZZ", "ZZZZ", 'Z');
+      internal_bus_out       : buffer proc_bus_gb_type := ((others => '0'), (others => '0'), '0', '0', "00", "0000", '0'); 
+      wired_out              : in     std_logic_vector(proc_buswidth-1 downto 0) := (others => '0');
+      wired_done             : in     std_logic;     
+      
       loading_savestate      : out    std_logic := '0';
       saving_savestate       : out    std_logic := '0';
       sleep_savestate        : out    std_logic := '0';
-      bus_ena_in             : in     std_logic;
+      pause_active           : in     std_logic;
+      memory_idle            : in     std_logic := '1';
       
-      gb_bus                 : inout  proc_bus_gb_type := ((others => 'Z'), (others => 'Z'), (others => 'Z'), 'Z', 'Z', 'Z', "ZZ", "ZZZZ", 'Z');
+      gb_bus                 : in      proc_bus_gb_type;      
        
       SAVE_BusAddr           : buffer std_logic_vector(27 downto 0);
       SAVE_BusRnW            : out    std_logic;
@@ -54,18 +57,68 @@ entity gba_savestates is
       bus_out_ena            : out    std_logic := '0';
       bus_out_active         : out    std_logic := '0'; 
       bus_out_be             : out    std_logic_vector(7 downto 0) := (others => '0');
-      bus_out_done           : in     std_logic
+      bus_out_done           : in     std_logic;
+      capture_safe           : in     std_logic := '1'
    );
 end entity;
 
 architecture arch of gba_savestates is
 
    constant STATESIZE      : integer := 16#18346#;
+   -- Pocket accuracy state v1. The byte count matches master, but timer
+   -- prescaler state does not. A distinct header also makes master reject
+   -- these images instead of silently treating them as its own format.
+   constant STATE_FORMAT   : std_logic_vector(31 downto 0) := x"47424131";
+   constant MASTER_FORMAT  : std_logic_vector(31 downto 0) := std_logic_vector(to_unsigned(STATESIZE, 32));
    
-   constant SETTLECOUNT    : integer := 100;
    constant HEADERCOUNT    : integer := 2;
    constant INTERNALSCOUNT : integer := 68;
    constant REGISTERCOUNT  : integer := 256;
+
+   -- Master and GBA1 share the body layout. Read ahead in the staged image
+   -- only on legacy loads, so every destination still gets one write.
+   constant TIMER_CONTROL  : natural := INTERNALSCOUNT + 16#100# / 4;
+   constant LIVE_SPSR      : natural := REG_SAVESTATE_REGS.Adr + 17;
+   signal legacy           : boolean := false;
+   signal spsr_bank        : natural range 0 to 63;
+   signal active_spsr      : std_logic_vector(31 downto 0);
+   signal timer_pair       : natural range 0 to 1;
+   signal divisor_lo, divisor_hi, best_divisor : unsigned(1 downto 0);
+   signal shared_phase     : std_logic_vector(9 downto 0);
+
+   -- Master wrote the live SPSR back to its bank on exception exit.
+   -- GBA1 uses the bank directly. User and System have no SPSR to replace.
+   function exception_bank(mode : std_logic_vector(3 downto 0)) return natural is
+   begin
+      case mode is
+         when x"1" => return REG_SAVESTATE_REGS_1_17.Adr; -- FIQ
+         when x"2" => return REG_SAVESTATE_REGS_2_17.Adr; -- IRQ
+         when x"3" => return REG_SAVESTATE_REGS_3_17.Adr; -- Supervisor
+         when x"7" => return REG_SAVESTATE_REGS_4_17.Adr; -- Abort
+         when x"B" => return REG_SAVESTATE_REGS_5_17.Adr; -- Undefined
+         when others => return LIVE_SPSR;
+      end case;
+   end function;
+
+   function import_word(index : natural; data, spsr : std_logic_vector(31 downto 0);
+                        bank : natural; phase : std_logic_vector(9 downto 0)) return std_logic_vector is
+      variable result : std_logic_vector(31 downto 0) := data;
+   begin
+      if index = bank and bank /= LIVE_SPSR then
+         result := spsr;
+      elsif index = REG_SAVESTATE_CPUMIXED.Adr then
+         result(REG_SAVESTATE_STOP.lower) := '0'; -- Master saved HALT only.
+      elsif index >= REG_SAVESTATE_TIMER.Adr and index < REG_SAVESTATE_TIMER.Adr + 4 then
+         -- Master applies timer_on_next (bit 1) on the next cycle batch.
+         result := (others => '0');
+         result(0) := data(1);
+         result(17 downto 2) := data(17 downto 2);
+         if index = REG_SAVESTATE_TIMER.Adr then
+            result(28 downto 19) := phase;
+         end if;
+      end if;
+      return result;
+   end function;
    
    constant SAVETYPESCOUNT : integer := 5;
    signal savetype_counter : integer range 0 to SAVETYPESCOUNT;
@@ -78,37 +131,32 @@ architecture arch of gba_savestates is
    (
       (x"2000000", 65536),
       (x"3000000", 8192),
-      --(x"4000000", 256),
       (x"5000000", 256),
       (x"6000000", 24576),
       (x"7000000", 256)
-      --(x"D000000", 8192),
-      --(x"E000000", 131072)
    );
    
-   constant REGDEFAULTCOUNT : integer := 6;
-   signal regdefault_counter : integer range 0 to REGDEFAULTCOUNT;
-   type t_regdefaulttype is record
-      addr  : std_logic_vector(7 downto 0);
-      def   : std_logic_vector(31 downto 0);
-   end record;
-   type t_regdefaults is array(0 to REGDEFAULTCOUNT - 1) of t_regdefaulttype;
-   constant regdefaults : t_regdefaults := 
-   (
-      (x"00", x"00000080"),
-      (x"20", x"00000100"),
-      (x"24", x"01000000"),
-      (x"30", x"00000100"),
-      (x"34", x"01000000"),
-      (x"88", x"00000200")
-   );
+   -- RAM contents survive a game reset. Rebuild the entire shadow, including
+   -- registers the next game may only partially write before taking a state.
+   signal regdefault_counter : integer range 0 to REGISTERCOUNT;
+   function register_default(word_index : natural) return std_logic_vector is
+   begin
+      case word_index * 4 is
+         when 16#00#           => return x"00000080"; -- DISPCNT
+         when 16#20# | 16#30# => return x"00000100"; -- BG2PA, BG3PA
+         when 16#24# | 16#34# => return x"01000000"; -- BG2PD, BG3PD
+         when 16#88#           => return x"00000200"; -- SOUNDBIAS
+         when others           => return x"00000000";
+      end case;
+   end function;
 
    type tstate is
    (
       IDLE,
       RESET_CLEAR,
       RESET_REGISTER,
-      SAVE_WAITJUMP,
+      RESET_CORE,
+      SAVE_WAITPAUSE,
       SAVE_WAITSETTLE,
       SAVEINTERNALS_WAIT,
       SAVEINTERNALS_READ,
@@ -121,9 +169,11 @@ architecture arch of gba_savestates is
       SAVESIZEAMOUNT,
       LOAD_WAITSETTLE,
       LOAD_HEADERAMOUNTCHECK,
+      LOAD_MASTER_MODE,
+      LOAD_MASTER_CONTROL,
+      LOAD_MASTER_TIMERS,
       LOADINTERNALS_READ,
       LOADINTERNALS_WRITEFIRST,
-      LOADINTERNALS_SETTLE,
       LOADINTERNALS_WRITE,
       LOADREGISTER_READ,
       LOADREGISTER_WRITEFIRST,
@@ -131,14 +181,13 @@ architecture arch of gba_savestates is
       LOADMEMORY_NEXT,
       LOADMEMORY_READ,
       LOADMEMORY_WRITEFIRST,
-      LOADMEMORY_WRITE
+      LOADMEMORY_WRITE,
+      LOAD_DRAIN
    );
    signal state : tstate := RESET_CLEAR;
    
    signal count    : integer range 0 to 131072 := 0;
    signal maxcount : integer range 0 to 131072;
-   
-   signal settle   : integer range 0 to SETTLECOUNT := 0;
    
    signal gb_on_1  : std_logic := '0';
    
@@ -153,21 +202,10 @@ architecture arch of gba_savestates is
    
    signal internal_databuffer   : std_logic_vector(63 downto 0) := (others => '0');
    signal first_dword           : std_logic := '0';
-
+   
    signal header_amount         : unsigned(31 downto 0) := (others => '0');
 
-   -- Gated pipeline for combinational bus readback signals.
-   -- done/Dout are purely combinational from Adr (address-decode MUX across
-   -- all eProcReg_gba instances).  The fan-out path takes ~10.7 ns — longer
-   -- than one 9.93 ns clock period.  We gate capture with bus_wait so that
-   -- done_r/dout_r only sample after Adr has been stable for a full extra
-   -- cycle, giving the decode ~20 ns (2 periods) to settle.  A matching
-   -- set_multicycle_path constraint in the SDC tells the fitter.
-   signal done_r   : std_logic := '0';
-   signal dout_r   : std_logic_vector(proc_buswidth-1 downto 0) := (others => '0');
-   signal bus_wait : std_logic := '0';
-
-begin
+begin 
 
    SAVE_BusACC          <= ACCESS_32BIT;
    internal_bus_out.acc <= ACCESS_32BIT;
@@ -186,7 +224,7 @@ begin
       )
       port map
       (
-         clk        => clk100,
+         clk        => clk,
          
          addr_a     => registerram_addr_r,
          datain_a   => x"00",
@@ -207,35 +245,57 @@ begin
    
    savestate_busy <= '0' when state = IDLE else '1';
 
-   process (clk100)
-   begin
-      if rising_edge(clk100) then
+   process (clk)
+      procedure read_body(index : natural; next_state : tstate) is
+      begin
+         bus_out_Adr    <= std_logic_vector(to_unsigned(savestate_address + HEADERCOUNT + index, 26));
+         bus_out_ena    <= '1';
+         bus_out_active <= '1';
+         state          <= next_state;
+      end procedure;
 
+      procedure start_restore(sequence_number : std_logic_vector(31 downto 0)) is
+      begin
+         header_amount        <= unsigned(sequence_number);
+         SAVE_BusRnW          <= '0';
+         internal_bus_out.adr <= (others => '0');
+         internal_bus_out.rnw <= '0';
+         count                <= 2;
+         loading_savestate    <= '1';
+         read_body(0, LOADINTERNALS_READ);
+      end procedure;
+   begin
+      if rising_edge(clk) then
+   
          SAVE_Bus_ena         <= '0';
          bus_out_ena          <= '0';
          internal_bus_out.ena <= '0';
          internal_bus_out.rst <= '0';
          reset                <= '0';
+         register_reset       <= '0';
          registerram_we       <= "0000";
          registerram_readen   <= '0';
          load_done            <= '0';
-
+         
          bus_out_be    <= x"FF";
-
-         -- Gated pipeline: only capture bus response when address is stable.
-         -- bus_wait is set to '1' by the state machine whenever Adr changes;
-         -- it auto-clears here after 1 cycle, then capture resumes.
-         if bus_wait = '0' then
-            done_r <= internal_bus_out.done;
-            dout_r <= internal_bus_out.Dout;
-         else
-            done_r <= '0';
-         end if;
-         bus_wait <= '0';
 
          gb_on_1 <= gb_on;
          
          registerram_readvalid <= registerram_readen;
+
+         if (gb_on = '1' and gb_on_1 = '0') then
+            register_reset <= '1';
+         end if;
+
+         -- The CPU can still write registers on the request edge and
+         -- while waiting for a safe pause. Never consume a one-cycle state
+         -- command in place of its simultaneous byte-enabled shadow write.
+         if (state = IDLE or state = SAVE_WAITPAUSE) and gb_on = '1' and
+             gb_bus.ena = '1' and gb_bus.rnw = '0' then
+            registerram_DataIn <= gb_bus.Din;
+            registerram_addr_w <= to_integer(unsigned(gb_bus.adr(9 downto 2)));
+            registerram_we     <= gb_bus.bEna;
+         end if;
 
          case state is
          
@@ -243,17 +303,15 @@ begin
                savetype_counter <= 0;
                if (gb_on = '0' and gb_on_1 = '1') then
                   state                <= RESET_CLEAR;
-               elsif (gb_bus.ena = '1' and gb_bus.rnw = '0') then
-                  registerram_DataIn   <= gb_bus.Din;
-                  registerram_addr_w   <= to_integer(unsigned(gb_bus.adr(9 downto 2)));
-                  registerram_we       <= gb_bus.bEna;
-               elsif (save = '1') then
-                  state                <= SAVE_WAITJUMP;
-                  header_amount        <= header_amount + 1;
-               elsif (load = '1') then
-                  state                <= LOAD_WAITSETTLE;
-                  settle               <= 0;
-                  sleep_savestate      <= '1';
+               else
+                  if (save = '1') then
+                     state                <= SAVE_WAITPAUSE;
+                     header_amount        <= header_amount + 1;
+                     sleep_savestate      <= '1';
+                  elsif (load = '1') then
+                     state                <= LOAD_WAITSETTLE;
+                     sleep_savestate      <= '1';
+                  end if;
                end if;
                
             -- #################
@@ -261,38 +319,54 @@ begin
             -- #################   
                
             when RESET_CLEAR =>
+               -- A short host reset can re-enable execution before the
+               -- shadow RAM has been cleared. Hold the guest throughout.
+               reset                <= '1';
                state                <= RESET_REGISTER;
                internal_bus_out.rst <= '1';
                regdefault_counter   <= 0;
                
-            when RESET_REGISTER => 
-               if (regdefault_counter < REGDEFAULTCOUNT) then
-                  registerram_DataIn   <= regdefaults(regdefault_counter).def;
-                  registerram_addr_w   <= to_integer(unsigned("00" & regdefaults(regdefault_counter).addr(7 downto 2)));
+            when RESET_REGISTER =>
+               reset <= '1';
+               if (regdefault_counter < REGISTERCOUNT) then
+                  registerram_DataIn   <= register_default(regdefault_counter);
+                  registerram_addr_w   <= regdefault_counter;
                   registerram_we       <= "1111";
                   regdefault_counter   <= regdefault_counter + 1;
                else
+                  state <= RESET_CORE;
+                  count <= 100;
+               end if;
+               
+            when RESET_CORE =>
+               reset <= '1';
+               if (count > 0) then
+                  count <= count - 1;
+               else
                   state <= IDLE;
-                  reset <= '1';
                end if;
 
             -- #################
             -- SAVE
             -- #################
             
-            when SAVE_WAITJUMP =>
-               if (cpu_jump = '1') then
-                  state                <= SAVE_WAITSETTLE;
-                  settle               <= 0;
-                  sleep_savestate      <= '1';
+            when SAVE_WAITPAUSE =>
+               if (pause_active = '1' and memory_idle = '1') then
+                  if capture_safe = '0' then
+                     -- A partial physical Flash command cannot be replayed
+                     -- safely. Abort before issuing the first storage word.
+                     state <= IDLE;
+                     sleep_savestate <= '0';
+                  else
+                     count <= 100;
+                     state <= SAVE_WAITSETTLE;
+                  end if;
                end if;
             
             when SAVE_WAITSETTLE =>
-               if (bus_ena_in = '1') then
-                  settle <= 0;
-               elsif (settle < SETTLECOUNT) then
-                  settle <= settle + 1;
-               else
+               if (count > 0) then
+                  count <= count - 1;
+               elsif (pause_active = '1' and memory_idle = '1') then
                   state                <= SAVEINTERNALS_WAIT;
                   first_dword          <= '1';
                   SAVE_BusRnW          <= '1';
@@ -303,31 +377,27 @@ begin
                   internal_bus_out.ena <= '1';
                   count                <= 2;
                   saving_savestate     <= '1';
-                  bus_wait             <= '1';
-                  done_r               <= '0';
-               end if;
-
+               end if;            
+            
             when SAVEINTERNALS_WAIT =>
-               if (done_r = '1') then
+               if (wired_done = '1') then
                   if (first_dword = '1') then
                      first_dword          <= '0';
                      internal_bus_out.adr <= std_logic_vector(unsigned(internal_bus_out.adr) + 1);
                      internal_bus_out.ena <= '1';
-                     bus_wait             <= '1';
-                     done_r               <= '0';
                      if (is_simu = '0') then
-                        internal_databuffer(31 downto 0) <= dout_r;
+                        internal_databuffer(31 downto 0) <= wired_out;
                      else
                         for i in 0 to 31 loop
-                           if (dout_r(i) = '0') then internal_databuffer(i) <= '0'; else internal_databuffer(i) <= '1'; end if;
+                           if (wired_out(i) = '0') then internal_databuffer(i) <= '0'; else internal_databuffer(i) <= '1'; end if;
                         end loop;
                      end if;
                   else
                      if (is_simu = '0') then
-                        internal_databuffer(63 downto 32) <= dout_r;
+                        internal_databuffer(63 downto 32) <= wired_out;
                      else
                         for i in 0 to 31 loop
-                           if (dout_r(i) = '0') then internal_databuffer(32 + i) <= '0'; else internal_databuffer(32 + i) <= '1'; end if;
+                           if (wired_out(i) = '0') then internal_databuffer(32 + i) <= '0'; else internal_databuffer(32 + i) <= '1'; end if;
                         end loop;
                      end if;
                      state       <= SAVEINTERNALS_READ;
@@ -335,7 +405,7 @@ begin
                end if;
               
             when SAVEINTERNALS_READ =>
-               if (done_r = '1') then
+               if (wired_done = '1') then
                   state          <= SAVEINTERNALS_WRITE;
                   bus_out_Din    <= internal_databuffer;
                   bus_out_ena    <= '1';
@@ -352,9 +422,7 @@ begin
                      count                <= count + 2;
                      internal_bus_out.adr <= std_logic_vector(unsigned(internal_bus_out.adr) + 1);
                      internal_bus_out.ena <= '1';
-                     bus_wait             <= '1';
-                     done_r               <= '0';
-                  else
+                  else 
                      state              <= SAVEREGISTER_READ;
                      first_dword        <= '1';
                      registerram_addr_r <= 0;
@@ -404,7 +472,7 @@ begin
                else
                   state          <= SAVESIZEAMOUNT;
                   bus_out_Adr    <= std_logic_vector(to_unsigned(savestate_address, 26));
-                  bus_out_Din    <= std_logic_vector(to_unsigned(STATESIZE, 32)) & std_logic_vector(header_amount);
+                  bus_out_Din    <= STATE_FORMAT & std_logic_vector(header_amount);
                   bus_out_ena    <= '1';
                   bus_out_active <= '1';
                   if (increaseSSHeaderCount = '0') then
@@ -457,11 +525,7 @@ begin
             -- #################
             
             when LOAD_WAITSETTLE =>
-               if (bus_ena_in = '1') then
-                  settle <= 0;
-               elsif (settle < SETTLECOUNT) then
-                  settle <= settle + 1;
-               else
+               if (pause_active = '1' and memory_idle = '1') then
                   state                <= LOAD_HEADERAMOUNTCHECK;
                   bus_out_Adr          <= std_logic_vector(to_unsigned(savestate_address, 26));
                   bus_out_rnw          <= '1';
@@ -472,23 +536,63 @@ begin
             when LOAD_HEADERAMOUNTCHECK =>
                if (bus_out_done = '1') then
                   bus_out_active       <= '0';
-                  if (bus_out_Dout(63 downto 32) = std_logic_vector(to_unsigned(STATESIZE, 32))) then
-                     header_amount        <= unsigned(bus_out_Dout(31 downto 0));
-                     state                <= LOADINTERNALS_READ;
-                     SAVE_BusRnW          <= '0';
-                     bus_out_Adr          <= std_logic_vector(to_unsigned(savestate_address + HEADERCOUNT, 26));
-                     bus_out_rnw          <= '1';
-                     bus_out_ena          <= '1';
-                     bus_out_active       <= '1';
-                     internal_bus_out.adr <= (others => '0');
-                     internal_bus_out.rnw <= '0';
-                     count                <= 2;
-                     loading_savestate    <= '1';
-                     bus_wait             <= '1';
-                     done_r               <= '0';
+                  legacy <= bus_out_Dout(63 downto 32) = MASTER_FORMAT;
+                  if (bus_out_Dout(63 downto 32) = STATE_FORMAT) then
+                     start_restore(bus_out_Dout(31 downto 0));
+                  elsif bus_out_Dout(63 downto 32) = MASTER_FORMAT then
+                     internal_databuffer(31 downto 0) <= bus_out_Dout(31 downto 0);
+                     read_body(REG_SAVESTATE_CPUMIXED.Adr, LOAD_MASTER_MODE);
                   else
                      state                <= IDLE;
                      sleep_savestate      <= '0';
+                  end if;
+               end if;
+
+            when LOAD_MASTER_MODE =>
+               if bus_out_done = '1' then
+                  spsr_bank    <= exception_bank(bus_out_Dout(9 downto 6));
+                  timer_pair   <= 0;
+                  best_divisor <= "00";
+                  shared_phase <= (others => '0');
+                  read_body(TIMER_CONTROL, LOAD_MASTER_CONTROL);
+               end if;
+
+            when LOAD_MASTER_CONTROL =>
+               if bus_out_done = '1' then
+                  -- Cascaded timers have no divider. TM0 ignores count-up.
+                  divisor_lo <= unsigned(bus_out_Dout(17 downto 16));
+                  divisor_hi <= unsigned(bus_out_Dout(49 downto 48));
+                  if timer_pair = 1 and bus_out_Dout(18) = '1' then divisor_lo <= "00"; end if;
+                  if bus_out_Dout(50) = '1' then divisor_hi <= "00"; end if;
+                  read_body(REG_SAVESTATE_TIMER.Adr + 2 * timer_pair, LOAD_MASTER_TIMERS);
+               end if;
+
+            when LOAD_MASTER_TIMERS =>
+               if bus_out_done = '1' then
+                  -- The largest active divisor determines every compatible
+                  -- lower phase. On a conflict keep it, breaking ties by
+                  -- lowest timer number. Disabled and /1 timers never win.
+                  if bus_out_Dout(1) = '1' and divisor_lo > best_divisor and
+                     (bus_out_Dout(33) = '0' or divisor_lo >= divisor_hi) then
+                     best_divisor <= divisor_lo;
+                     shared_phase <= bus_out_Dout(28 downto 19);
+                  elsif bus_out_Dout(33) = '1' and divisor_hi > best_divisor then
+                     best_divisor <= divisor_hi;
+                     shared_phase <= bus_out_Dout(60 downto 51);
+                  end if;
+
+                  -- Master normally drains overflows before capture. Never
+                  -- silently lose an outstanding reload, IRQ or cascade.
+                  if (bus_out_Dout(1) = '1' and bus_out_Dout(18) = '1') or
+                     (bus_out_Dout(33) = '1' and bus_out_Dout(50) = '1') then
+                     bus_out_active  <= '0';
+                     sleep_savestate <= '0';
+                     state           <= IDLE;
+                  elsif timer_pair = 0 then
+                     timer_pair <= 1;
+                     read_body(TIMER_CONTROL + 2, LOAD_MASTER_CONTROL);
+                  else
+                     start_restore(internal_databuffer(31 downto 0));
                   end if;
                end if;
             
@@ -497,24 +601,26 @@ begin
                   bus_out_active       <= '0';
                   state                <= LOADINTERNALS_WRITEFIRST;
                   internal_bus_out.Din <= bus_out_Dout(31 downto 0);
+                  if legacy then
+                     if count - 2 = LIVE_SPSR then active_spsr <= bus_out_Dout(31 downto 0); end if;
+                     internal_bus_out.Din <= import_word(count - 2, bus_out_Dout(31 downto 0), active_spsr, spsr_bank, shared_phase);
+                  end if;
                   internal_bus_out.ena <= '1';
                end if;
                
             when LOADINTERNALS_WRITEFIRST =>
-               if (done_r = '1') then
-                  state                <= LOADINTERNALS_SETTLE;
+               if (wired_done = '1') then
+                  state                <= LOADINTERNALS_WRITE;
                   internal_bus_out.adr <= std_logic_vector(unsigned(internal_bus_out.adr) + 1);
                   internal_bus_out.Din <= bus_out_Dout(63 downto 32);
-                  bus_wait             <= '1';
-                  done_r               <= '0';
-               end if;
-
-            when LOADINTERNALS_SETTLE =>
-                  state                <= LOADINTERNALS_WRITE;
+                  if legacy then
+                     internal_bus_out.Din <= import_word(count - 1, bus_out_Dout(63 downto 32), active_spsr, spsr_bank, shared_phase);
+                  end if;
                   internal_bus_out.ena <= '1';
-
-            when LOADINTERNALS_WRITE =>
-               if (done_r = '1') then
+               end if;
+            
+            when LOADINTERNALS_WRITE => 
+               if (wired_done = '1') then
                   bus_out_Adr <= std_logic_vector(unsigned(bus_out_Adr) + 2);
                   if (count < INTERNALSCOUNT) then
                      state          <= LOADINTERNALS_READ;
@@ -522,9 +628,7 @@ begin
                      bus_out_ena    <= '1';
                      bus_out_active <= '1';
                      internal_bus_out.adr <= std_logic_vector(unsigned(internal_bus_out.adr) + 1);
-                     bus_wait             <= '1';
-                     done_r               <= '0';
-                  else
+                  else 
                      state              <= LOADREGISTER_READ;
                      SAVE_BusAddr       <= x"4000000";
                      registerram_addr_w <= 0;
@@ -579,13 +683,21 @@ begin
                   bus_out_ena    <= '1';
                   bus_out_active <= '1';
                else
-                  state             <= IDLE;
-                  reset             <= '1';
+                  state <= LOAD_DRAIN;
+                  count <= 4; -- let the synchronized drain status catch the last enqueue
+               end if;
+
+            when LOAD_DRAIN =>
+               if count > 0 then
+                  count <= count - 1;
+               elsif (memory_idle = '1') then
+                  state             <= RESET_CORE;
+                  count             <= 100;
                   loading_savestate <= '0';
                   sleep_savestate   <= '0';
                   load_done         <= '1';
                end if;
-            
+
             when LOADMEMORY_READ =>
                if (bus_out_done = '1') then
                   bus_out_active    <= '0';
@@ -619,6 +731,19 @@ begin
          
          
          end case;
+         -- Reset/abort must also work while waiting for a transport response.
+         if (gb_on = '0' and gb_on_1 = '1') then
+            state <= RESET_CLEAR;
+            sleep_savestate <= '0';
+            saving_savestate <= '0';
+            loading_savestate <= '0';
+            bus_out_active <= '0';
+            bus_out_ena <= '0';
+            SAVE_Bus_ena <= '0';
+            internal_bus_out.ena <= '0';
+            load_done <= '0';
+         end if;
+
          
       end if;
    end process;

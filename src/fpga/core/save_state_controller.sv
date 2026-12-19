@@ -9,7 +9,7 @@
 //   Phase 1: Bridge writes → load FIFO → drain to SDRAM staging area
 //   Phase 2: gba_savestates reads → serve from SDRAM staging area
 //
-// SDRAM staging avoids load FIFO overflow (GBA state ~389 KB >> 16 KB FIFO).
+// SDRAM staging avoids load FIFO overflow (396568 bytes vs a 2 KiB FIFO).
 // Based on openfpga-GBC save_state_controller.sv (budude2), extended with
 // SDRAM staging for the larger GBA save state.
 //
@@ -17,6 +17,7 @@
 module save_state_controller (
     input wire clk_74a,
     input wire clk_sys,
+    input wire reset,
 
     // APF Bridge
     input wire bridge_wr,
@@ -56,9 +57,10 @@ module save_state_controller (
 
     // SDRAM staging ports (muxed onto ch1 in core_top.sv)
     output reg         sdram_wr_req,
+    output wire        ss_write_reserve, // Hold off the boot writers while issuing a halfword
     output reg  [24:0] sdram_wr_addr,
     output reg  [15:0] sdram_wr_data,
-    input  wire        sdram_wr_pending,  // High while SDRAM write latch occupied
+    input  wire        sdram_wr_pending,  // SDRAM latch occupied or another writer already issued
 
     output reg         sdram_rd_req,
     output reg  [24:0] sdram_rd_addr,
@@ -77,14 +79,16 @@ module save_state_controller (
 
 // gba_savestates.vhd STATESIZE = 0x18346 (address units, 2 per 64-bit transfer)
 // Total 64-bit transfers = 0x18346 / 2 = 0xC1A3
-localparam [24:0] STAGING_BASE_DWORD = 25'h810000;  // After EWRAM (0x800000-0x80FFFF)
-localparam [24:0] STAGING_BASE_WORD  = 25'h1020000; // STAGING_BASE_DWORD * 2 (WORD addr)
-localparam [19:0] TOTAL_FIFO_ENTRIES = 20'hC1A3;     // 49571 64-bit transfers
+// Byte base 0x20C0000, after the shifted 32 MiB ROM and 256 KiB EWRAM.
+localparam [24:0] STAGING_BASE_DWORD = 25'h830000;
+localparam [24:0] STAGING_BASE_WORD  = STAGING_BASE_DWORD << 1;
+localparam [19:0] TOTAL_FIFO_ENTRIES = 20'hC1A3; // 49571 64-bit transfers
 
 // Header is saved LAST by gba_savestates but loaded FIRST.
 // Sequential entry index for header = TOTAL_FIFO_ENTRIES - 1.
 // DWORD offset = (TOTAL_FIFO_ENTRIES - 1) * 2 = 0x18344.
-localparam [24:0] HEADER_STAGING_DWORD = STAGING_BASE_DWORD + 25'h18344;
+localparam [24:0] HEADER_STAGING_DWORD = STAGING_BASE_DWORD +
+    ({5'd0, TOTAL_FIFO_ENTRIES} << 1) - 25'd2;
 
 // Minimum write spacing: 4 clk_sys cycles between SDRAM writes
 // Actual gating uses sdram_wr_pending handshake to prevent write latch overflow
@@ -134,19 +138,24 @@ synch_3 #(.WIDTH(8)) savestate_out (
 // ============================================================
 
 wire        fifo_load_empty;
+wire        fifo_load_wr_empty, load_writer_empty;
 reg         fifo_load_read_req = 0;
 wire [63:0] fifo_load_dout;
 reg         fifo_load_clr = 0;
+
+// One unpaired 32-bit write is invisible on the 64-bit read side.
+synch_3 load_empty_sync(.i(fifo_load_wr_empty), .o(load_writer_empty), .clk(clk_sys));
 
 dcfifo_mixed_widths fifo_load (
     .data    (bridge_wr_data),
     .rdclk   (clk_sys),
     .rdreq   (fifo_load_read_req),
     .wrclk   (clk_74a),
-    .wrreq   (bridge_wr && bridge_addr[31:28] == 4'h4),
+    .wrreq   (!reset && bridge_wr && bridge_addr[31:28] == 4'h4),
     .q       (fifo_load_dout),
     .rdempty (fifo_load_empty),
-    .aclr    (fifo_load_clr)
+    .wrempty (fifo_load_wr_empty),
+    .aclr    (reset | fifo_load_clr)
 );
 defparam fifo_load.intended_device_family = "Cyclone V",
     fifo_load.lpm_numwords = 512,
@@ -187,7 +196,7 @@ dcfifo_mixed_widths fifo_save (
     }),
     .rdempty (fifo_save_rd_empty),
     .wrempty (fifo_save_wr_empty),
-    .aclr    (1'b0)
+    .aclr    (reset)
 );
 defparam fifo_save.intended_device_family = "Cyclone V",
     fifo_save.lpm_numwords = 4,
@@ -208,32 +217,30 @@ defparam fifo_save.intended_device_family = "Cyclone V",
 // When bridge reads 0x4xxxxxxx, serve data from save FIFO
 // ============================================================
 
-reg         prev_bridge_rd;
-reg  [1:0]  save_read_state = 0;
-reg  [20:0] last_unloader_addr = 21'hFFFF;
+reg         prev_bridge_rd = 0;
+reg         save_read_pending = 0;
+reg  [20:0] last_unloader_addr = 21'h1FFFFF;
+
+wire save_active_bridge;
 
 wire [27:0] bridge_save_addr = bridge_addr[27:0];
 
-localparam SAVE_RD_NONE = 0;
-localparam SAVE_RD_REQ  = 1;
-
 always @(posedge clk_74a) begin
     prev_bridge_rd <= bridge_rd;
-
-    if (bridge_rd && ~prev_bridge_rd && bridge_addr[31:28] == 4'h4) begin
-        if (~fifo_save_rd_empty && bridge_save_addr[22:2] != last_unloader_addr) begin
-            save_read_state <= SAVE_RD_REQ;
-            fifo_save_read_req <= 1;
-            last_unloader_addr <= bridge_save_addr[22:2];
-        end
+    fifo_save_read_req <= 0;
+    if (reset || !save_active_bridge) begin
+        save_read_pending <= 0;
+        last_unloader_addr <= 21'h1FFFFF;
+    end else if (bridge_rd && !prev_bridge_rd && bridge_addr[31:28] == 4'h4 &&
+                 bridge_save_addr[22:2] != last_unloader_addr) begin
+        // APF samples the result on the next word. An EWRAM fetch can
+        // still be in flight when this one-cycle read strobe arrives.
+        save_read_pending <= 1;
+        last_unloader_addr <= bridge_save_addr[22:2];
+    end else if (save_read_pending && !fifo_save_rd_empty) begin
+        save_read_pending <= 0;
+        fifo_save_read_req <= 1;
     end
-
-    case (save_read_state)
-        SAVE_RD_REQ: begin
-            save_read_state <= SAVE_RD_NONE;
-            fifo_save_read_req <= 0;
-        end
-    endcase
 end
 
 // ============================================================
@@ -269,6 +276,12 @@ localparam S_LOAD_COMPLETE     = 5'd27;
 
 reg [4:0] state = S_NONE;
 
+synch_3 save_active_sync (
+    .i(state >= S_SAVE_BUSY && state <= S_SAVE_WAIT_ACK),
+    .o(save_active_bridge), .clk(clk_74a)
+);
+
+
 // Staging registers
 reg [63:0] staging_buffer;                // Latched FIFO output / SDRAM read buffer
 reg [24:0] staging_wr_addr;              // Current WORD write address
@@ -282,6 +295,13 @@ reg        save_state_loading = 0;       // Load sequence active
 reg        savestate_load_cmd = 0;       // APF load command received
 reg        staging_complete = 0;         // All data written to SDRAM
 reg        load_done_seen = 0;           // gba_savestates signaled load_done
+// Allow about 1.33 seconds at 100.66 MHz between APF transfers, including
+// the final load command. Only count waits for the host, never SDRAM writes
+// or the time needed for a cartridge copy or a native restore.
+reg [26:0] load_empty_cycles = 0;
+wire waiting_for_host =
+    (state == S_NONE && fifo_load_empty && (savestate_load_cmd || !load_writer_empty)) ||
+    (state == S_STAGE_IDLE && (staging_complete ? !savestate_load_cmd : fifo_load_empty));
 
 // FIFO clear counter — dcfifo with write_aclr_synch="ON" and wrsync_delaypipe=5
 // requires aclr held long enough for synchronizer propagation (~5 wrclk = ~7 clk_sys).
@@ -300,6 +320,10 @@ reg        prev_ss_busy = 0;
 // Phase 2 mux control
 assign ss_serving_active = (state >= S_LOAD_TRIGGER && state <= S_LOAD_COMPLETE);
 
+// All three channel 1 writers use registered request pulses. Reserve the
+// issue edge and the pulse itself. Once accepted, wr_pending takes over.
+assign ss_write_reserve = state == S_STAGE_WR || sdram_wr_req;
+
 // Core pause during load — prevents SDRAM read contention during Phase 1 staging,
 // which would starve writes and overflow the load FIFO on read-heavy games (e.g. F-Zero).
 assign ss_loading = save_state_loading;
@@ -317,6 +341,10 @@ always @(posedge clk_sys) begin
     fifo_load_read_req  <= 0;
     sdram_wr_req        <= 0;
     sdram_rd_req        <= 0;
+
+    // Acknowledge levels must survive the CDC and drop in every FSM state.
+    if (!savestate_start_s) savestate_start_ack <= 0;
+    if (!savestate_load_s) savestate_load_ack <= 0;
 
     // Track load_done from gba_savestates
     if (load_done)
@@ -343,14 +371,13 @@ always @(posedge clk_sys) begin
     // ----------------------------------------------------------------
     // Detect FIFO data arrival → start staging (only when idle)
     // ----------------------------------------------------------------
-    if (state == S_NONE && ~fifo_load_empty && ~save_state_loading
-            && fifo_settle_count == 0) begin
+    if (state == S_NONE && !fifo_load_empty && !save_state_loading &&
+        !fifo_load_clr && fifo_settle_count == 0) begin
         state              <= S_STAGE_FIFO_RD;
         save_state_loading <= 1;
         staging_wr_addr    <= STAGING_BASE_WORD;
         staging_fifo_count <= 20'd0;
         staging_complete   <= 0;
-        savestate_load_cmd <= 0;
         load_done_seen     <= 0;
         staging_buffer     <= 64'd0;
     end
@@ -359,26 +386,53 @@ always @(posedge clk_sys) begin
     // Detect save start command (rising edge)
     // ----------------------------------------------------------------
     if (savestate_start_s && ~prev_savestate_start) begin
-        state                <= S_SAVE_BUSY;
         savestate_start_ack  <= 1;
-        savestate_start_ok   <= 0;
-        savestate_start_err  <= 0;
-        savestate_load_ok    <= 0;
-        savestate_load_err   <= 0;
-        ss_save              <= 1;
-        save_state_loading   <= 0;  // Reset in case we were stuck in staging
+        if (state == S_NONE && fifo_load_empty && !ss_busy && !savestate_load_cmd) begin
+            state                <= S_SAVE_BUSY;
+            savestate_start_busy <= 1;
+            savestate_start_ok   <= 0;
+            savestate_start_err  <= 0;
+            savestate_load_ok    <= 0;
+            savestate_load_err   <= 0;
+            ss_save              <= 1;
+        end else if (!savestate_start_busy) begin
+            // Wake can upload a state while the guest is in reset, but
+            // capture needs a running game to respond to ss_save.
+            savestate_start_ok  <= 0;
+            savestate_start_err <= 1;
+        end
     end
 
     // ----------------------------------------------------------------
     // Detect load command from APF (rising edge)
     // ----------------------------------------------------------------
-    if (savestate_load_s && ~prev_savestate_load) begin
-        savestate_load_cmd  <= 1;
+    if (savestate_load_s && !prev_savestate_load) begin
         savestate_load_ack  <= 1;
-        savestate_load_ok   <= 0;
-        savestate_load_err  <= 0;
-        savestate_start_ok  <= 0;
-        savestate_start_err <= 0;
+        if (state >= S_SAVE_BUSY && state <= S_SAVE_WAIT_ACK) begin
+            // Acknowledge a conflicting command without wedging the bridge.
+            savestate_load_ok  <= 0;
+            savestate_load_err <= 1;
+        end else begin
+            savestate_load_cmd  <= 1;
+            savestate_load_busy <= 1;
+            savestate_load_ok   <= 0;
+            savestate_load_err  <= 0;
+            savestate_start_ok  <= 0;
+            savestate_start_err <= 0;
+        end
+    end
+
+    // A truncated image used to pause execution forever. No native register
+    // or RAM write has been issued yet, so use the normal failed-load cleanup.
+    if (waiting_for_host && !(savestate_load_s && !prev_savestate_load) &&
+        !(savestate_start_s && !prev_savestate_start)) begin
+        load_empty_cycles <= load_empty_cycles + 1'b1;
+        if (&load_empty_cycles) begin
+            state <= S_LOAD_WAIT_DONE;
+            load_done_seen <= 0;
+        end
+    end else begin
+        load_empty_cycles <= 0;
     end
 
     case (state)
@@ -388,13 +442,6 @@ always @(posedge clk_sys) begin
         // ============================================================
 
         S_SAVE_BUSY: begin
-            // Hold ack until bridge drops savestate_start (proper CDC handshake).
-            // clk_sys ack pulse (1 cycle = ~10 ns) is shorter than clk_74a period
-            // (~13.5 ns) and can be missed by synch_3. Holding until start drops
-            // guarantees the bridge sees it.
-            if (~savestate_start_s)
-                savestate_start_ack <= 0;
-
             savestate_start_busy <= 1;
 
             if (ss_req) begin
@@ -403,6 +450,11 @@ always @(posedge clk_sys) begin
                 fifo_save_write_req  <= 1;
                 savestate_start_busy <= 0;
                 savestate_start_ok   <= 1;
+            end else if (prev_ss_busy && !ss_busy) begin
+                // Native capture declined before its first FIFO word.
+                savestate_start_busy <= 0;
+                savestate_start_err  <= 1;
+                state                <= S_NONE;
             end
         end
 
@@ -434,13 +486,12 @@ always @(posedge clk_sys) begin
         // ============================================================
 
         S_STAGE_FIFO_RD: begin
-            if (~fifo_load_empty) begin
+            if (staging_complete && savestate_load_cmd) begin
+                state <= S_LOAD_TRIGGER;
+            end else if (~fifo_load_empty && !staging_complete) begin
                 // Read next 64-bit entry from FIFO
                 fifo_load_read_req <= 1;
                 state <= S_STAGE_FIFO_WAIT;
-            end else if (staging_complete && savestate_load_cmd) begin
-                // All data staged and APF load command received → Phase 2
-                state <= S_LOAD_TRIGGER;
             end else begin
                 // FIFO empty, wait for more data or load command
                 state <= S_STAGE_IDLE;
@@ -462,7 +513,7 @@ always @(posedge clk_sys) begin
             state            <= S_STAGE_WR;
         end
 
-        S_STAGE_WR: begin
+        S_STAGE_WR: if (!sdram_wr_pending) begin
             // Write current 16-bit word to SDRAM
             sdram_wr_req  <= 1;
             sdram_wr_addr <= staging_wr_addr;
@@ -498,7 +549,7 @@ always @(posedge clk_sys) begin
 
         S_STAGE_IDLE: begin
             // Waiting for FIFO data or staging completion + load command
-            if (~fifo_load_empty) begin
+            if (~fifo_load_empty && !staging_complete) begin
                 state <= S_STAGE_FIFO_RD;
             end else if (staging_complete && savestate_load_cmd) begin
                 state <= S_LOAD_TRIGGER;
@@ -509,11 +560,13 @@ always @(posedge clk_sys) begin
         // LOAD Phase 2: Serve data from SDRAM to gba_savestates
         // ============================================================
 
-        S_LOAD_TRIGGER: begin
+        // Pocket may have delivered the entire wake image during ROM
+        // import. Keep reporting busy until the native engine can run.
+        S_LOAD_TRIGGER: if (!ss_busy) begin
             // Pulse ss_load to start gba_savestates load sequence
             // gba_savestates: IDLE → LOAD_WAITSETTLE (sleep_savestate='1', core pauses)
             ss_load             <= 1;
-            savestate_load_ack  <= 0;
+            // Ack stays high until the synchronized APF command drops.
             savestate_load_busy <= 1;
             state               <= S_LOAD_SERVE;
         end
@@ -585,6 +638,8 @@ always @(posedge clk_sys) begin
             // fifo_load_clr managed by fifo_clr_count counter
             savestate_load_busy <= 0;
             save_state_loading  <= 0;
+            savestate_load_cmd  <= 0;
+            staging_complete    <= 0;
 
             if (load_done_seen) begin
                 savestate_load_ok  <= 1;
@@ -599,6 +654,40 @@ always @(posedge clk_sys) begin
         end
 
     endcase
+
+    // Cancel both transport phases when a game/reset lifecycle ends. FIFOs
+    // clear with reset too, so the next operation cannot consume old words.
+    if (reset) begin
+        state <= S_NONE;
+        prev_ss_busy <= 0;
+        prev_savestate_start <= 0;
+        prev_savestate_load <= 0;
+        savestate_start_ack <= 0;
+        savestate_start_busy <= 0;
+        savestate_start_ok <= 0;
+        savestate_start_err <= 0;
+        savestate_load_ack <= 0;
+        savestate_load_busy <= 0;
+        savestate_load_ok <= 0;
+        savestate_load_err <= 0;
+        save_state_loading <= 0;
+        savestate_load_cmd <= 0;
+        staging_complete <= 0;
+        staging_fifo_count <= 0;
+        staging_wr_delay <= 0;
+        load_done_seen <= 0;
+        load_empty_cycles <= 0;
+        fifo_clr_count <= 0;
+        fifo_settle_count <= 8;
+        fifo_load_clr <= 0;
+        fifo_load_read_req <= 0;
+        fifo_save_write_req <= 0;
+        ss_save <= 0;
+        ss_load <= 0;
+        ss_ack <= 0;
+        sdram_wr_req <= 0;
+        sdram_rd_req <= 0;
+    end
 end
 
 endmodule

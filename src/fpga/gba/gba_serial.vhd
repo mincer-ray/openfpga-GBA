@@ -8,11 +8,12 @@ use work.pReg_gba_serial.all;
 entity gba_serial is
    port
    (
+      clk1x             : in    std_logic;
       clk100            : in    std_logic;
-      gb_bus            : inout proc_bus_gb_type := ((others => 'Z'), (others => 'Z'), (others => 'Z'), 'Z', 'Z', 'Z', "ZZ", "ZZZZ", 'Z');
+      gb_bus            : in    proc_bus_gb_type;
+      wired_out         : out   std_logic_vector(proc_buswidth-1 downto 0);
+      wired_done        : out   std_logic;
 
-      new_cycles        : in  unsigned(7 downto 0);
-      new_cycles_valid  : in  std_logic;
       new_exact_cycle   : in  std_logic;
 
       -- A physical peer continues running while a savestate is loaded. Abort
@@ -35,7 +36,8 @@ entity gba_serial is
       serial_sd_in      : in  std_logic;
       serial_sc_out     : out std_logic := '0';
       serial_sc_oe      : out std_logic := '0';
-      serial_sc_in      : in  std_logic
+      serial_sc_in      : in  std_logic;
+      stop_wake         : out std_logic := '0'
    );
 end entity;
 
@@ -86,11 +88,9 @@ architecture arch of gba_serial is
    end function;
 
    signal REG_SIODATA32   : std_logic_vector(SIODATA32  .upper downto SIODATA32  .lower) := (others => '0');
-   signal REG_SIOMULTI0   : std_logic_vector(SIOMULTI0  .upper downto SIOMULTI0  .lower) := (others => '0');
    signal REG_SIOMULTI1   : std_logic_vector(SIOMULTI1  .upper downto SIOMULTI1  .lower) := (others => '0');
    signal REG_SIOCNT      : std_logic_vector(SIOCNT     .upper downto SIOCNT     .lower) := (others => '0');
    signal REG_SIOMLT_SEND : std_logic_vector(SIOMLT_SEND.upper downto SIOMLT_SEND.lower) := (others => '0');
-   signal REG_SIODATA8    : std_logic_vector(SIODATA8   .upper downto SIODATA8   .lower) := (others => '0');
    signal REG_SIOMLT_SEND_BUS : std_logic_vector(SIOMLT_SEND.upper downto SIOMLT_SEND.lower) := (others => '0');
    signal REG_SIODATA8_BUS    : std_logic_vector(SIODATA8   .upper downto SIODATA8   .lower) := (others => '0');
    signal REG_RCNT        : std_logic_vector(RCNT       .upper downto RCNT       .lower) := (others => '0');
@@ -125,28 +125,28 @@ architecture arch of gba_serial is
 
    signal RCNT_READBACK   : std_logic_vector(RCNT       .upper downto RCNT       .lower) := (others => '0');
    signal RCNT_written    : std_logic;
-   signal RCNT_bEna       : std_logic_vector(3 downto 0);
 
    -- SIODATA32 readback — serves reads for SIODATA32 (0x120, 32-bit),
    -- SIOMULTI0 (0x120, lower 16-bit), and SIOMULTI1 (0x122, upper 16-bit)
-   signal REG_SIODATA32_READBACK : std_logic_vector(31 downto 0) := (others => '1');
-   signal SIODATA32_READBACK_BUS : std_logic_vector(31 downto 0) := (others => '1');
-   signal REG_SIOMULTI23_READBACK : std_logic_vector(31 downto 0) := (others => '1');
+   signal REG_SIODATA32_READBACK : std_logic_vector(31 downto 0) := (others => '0');
+   signal SIODATA32_READBACK_BUS : std_logic_vector(31 downto 0) := (others => '0');
+   signal REG_SIOMULTI23_READBACK : std_logic_vector(31 downto 0) := (others => '0');
    -- Slot being received/transmitted (0 = parent word, 1-3 = children).
    signal multi_slot      : integer range 0 to 3 := 0;
    -- Child: our cable position, learned from the slot we transmitted in.
    signal multi_local_id  : std_logic_vector(1 downto 0) := "01";
    signal multi_sent      : std_logic := '0';
    signal SIODATA32_written      : std_logic;
-   signal SIOMULTI0_written      : std_logic;
+   signal SIODATA32_bEna         : std_logic_vector(3 downto 0);
    signal SIOMULTI1_written      : std_logic;
+   signal SIOMULTI1_bEna         : std_logic_vector(3 downto 0);
 
    -- Shared readback for the 0x12A alias (SIOMLT_SEND in multi-player,
    -- SIODATA8 in normal/UART modes).
    signal REG_SIO12A_READBACK : std_logic_vector(15 downto 0) := (others => '0');
    -- SIODATA8 / SIOMLT_SEND readback (0x12A, 16-bit)
    signal REG_SIODATA8_READBACK : std_logic_vector(15 downto 0) := (others => '0');
-   signal SIODATA8_written      : std_logic;
+   signal SIODATA8_bEna         : std_logic_vector(3 downto 0);
    signal SIOMLT_SEND_written   : std_logic;
    signal SIO12A_word_written   : std_logic;
    signal multi_local_send_word : std_logic_vector(15 downto 0);
@@ -182,11 +182,19 @@ architecture arch of gba_serial is
    signal normal_sc_oe       : std_logic;
    signal normal_sc_readback : std_logic;
 
+   -- UART transport is not implemented, but its idle pins still have defined
+   -- roles: SO marks idle high; SD deasserts CTS when RX is disabled. With no
+   -- receiver filling a buffer, enabled RX remains ready (SD low).
+   signal uart_sd_out : std_logic;
+
    -- JoyBus command/physical engine.
    signal joy_so_out          : std_logic;
    signal joy_so_oe           : std_logic;
    signal joy_recv_accept     : std_logic;
    signal joy_recv_data       : std_logic_vector(31 downto 0);
+   signal joy_recv_bit_valid  : std_logic;
+   signal joy_recv_bit_index  : std_logic_vector(1 downto 0);
+   signal joy_recv_bit_value  : std_logic;
    signal joy_read_accept     : std_logic;
    signal joy_read_rewritten  : std_logic := '0';
    signal joy_command_complete : std_logic;
@@ -198,6 +206,9 @@ architecture arch of gba_serial is
    signal multi_phase     : multi_phase_type := MULTI_PHASE_IDLE;
    signal multi_active    : std_logic := '0';
    signal multi_busy_state : std_logic := '0';
+   -- A software start can be visible before an unassigned unit sees a cable
+   -- frame. Keep that request separate from the physical transfer state.
+   signal multi_start_pending : std_logic := '0';
    signal multi_sending   : std_logic := '0';
    signal multi_bitcount  : integer range 0 to 18 := 0;
    signal multi_cycles    : unsigned(11 downto 0) := (others => '0');
@@ -217,7 +228,6 @@ architecture arch of gba_serial is
    signal multi_is_parent : std_logic := '0';
    signal multi_role_valid : std_logic := '0';
    signal multi_rx_first  : std_logic := '0';
-   signal multi_send_pending : std_logic := '0';
    signal multi_endcount  : integer range 0 to 40000 := 0;
    signal multi_endlimit  : integer range 0 to 40000 := 2610;
    signal multi_role_sample_parent : std_logic := '0';
@@ -225,7 +235,6 @@ architecture arch of gba_serial is
    signal multi_id_valid : std_logic := '0';
    signal multi_si_seen_low : std_logic := '0';
    signal multi_child_finish_ok : std_logic;
-   signal multi_disconnected_idle  : std_logic;
 
    signal sc_rise         : std_logic;
    signal sc_fall         : std_logic;
@@ -240,14 +249,71 @@ architecture arch of gba_serial is
    -- guard so host-controlled fast-forward cannot race an accessory timeout.
    signal link_guard_counter : unsigned(21 downto 0) := (others => '0');
 
+   type t_reg_wired_or is array(0 to 14) of std_logic_vector(31 downto 0);
+   signal reg_wired_or : t_reg_wired_or;
+   signal reg_wired_done : unsigned(0 to 14);
+   -- Physical state advances at 6x; CPU-visible readback is sampled at 1x.
+   -- The PLL rising edges align. Retiming this direct register bus on the
+   -- intervening falling service edge keeps the same native-edge value,
+   -- while separating its launch from the native capture for hold timing.
+   signal SIODATA32_READBACK_BUS_half : std_logic_vector(31 downto 0) := (others => '0');
+   signal SIODATA32_READBACK_BUS_1x : std_logic_vector(31 downto 0) := (others => '0');
+   signal REG_SIOMULTI23_READBACK_1x : std_logic_vector(31 downto 0) := (others => '0');
+   signal SIOCNT_READBACK_1x : std_logic_vector(15 downto 0) := (others => '0');
+   signal REG_SIOCNT_SEND_READBACK_1x : std_logic_vector(31 downto 0) := (others => '0');
+   signal REG_SIO12A_READBACK_1x : std_logic_vector(15 downto 0) := (others => '0');
+   signal RCNT_READBACK_1x : std_logic_vector(15 downto 0) := (others => '0');
+   signal REG_IR_1x : std_logic_vector(15 downto 0) := (others => '0');
+   signal JOYCNT_READBACK_1x : std_logic_vector(15 downto 0) := (others => '0');
+   signal JOY_RECV_READBACK_1x : std_logic_vector(31 downto 0) := (others => '0');
+   signal JOYSTAT_READBACK_1x : std_logic_vector(15 downto 0) := (others => '0');
+
 begin
+   process (clk100)
+   begin
+      if falling_edge(clk100) then
+         SIODATA32_READBACK_BUS_half <= SIODATA32_READBACK_BUS;
+      end if;
+   end process;
+
+   process (clk1x)
+   begin
+      if rising_edge(clk1x) then
+         SIODATA32_READBACK_BUS_1x <= SIODATA32_READBACK_BUS_half;
+         REG_SIOMULTI23_READBACK_1x <= REG_SIOMULTI23_READBACK;
+         SIOCNT_READBACK_1x <= SIOCNT_READBACK;
+         REG_SIOCNT_SEND_READBACK_1x <= REG_SIOCNT_SEND_READBACK;
+         REG_SIO12A_READBACK_1x <= REG_SIO12A_READBACK;
+         RCNT_READBACK_1x <= RCNT_READBACK;
+         REG_IR_1x <= REG_IR;
+         JOYCNT_READBACK_1x <= JOYCNT_READBACK;
+         JOY_RECV_READBACK_1x <= JOY_RECV_READBACK;
+         JOYSTAT_READBACK_1x <= JOYSTAT_READBACK;
+         -- Only a low SI level in general-purpose mode can wake STOP.
+         stop_wake <= '0';
+         if serial_mode = SERIAL_GPIO and REG_RCNT(8) = '1' and si_sync(1) = '0' then
+            stop_wake <= '1';
+         end if;
+      end if;
+   end process;
+
+   process (all)
+      variable result : std_logic_vector(31 downto 0);
+   begin
+      result := (others => '0');
+      for i in reg_wired_or'range loop
+         result := result or reg_wired_or(i);
+      end loop;
+      wired_out <= result;
+   end process;
+   wired_done <= '0' when reg_wired_done = 0 else '1';
 
    -- SIODATA32 at 0x120 (32-bit) — also serves SIOMULTI0 (lower 16) and SIOMULTI1 (upper 16)
-   iSIODATA32   : entity work.eProcReg_gba generic map (SIODATA32  ) port map  (clk100, gb_bus, SIODATA32_READBACK_BUS, REG_SIODATA32, SIODATA32_written);
+   iSIODATA32   : entity work.eProcReg_gba generic map (SIODATA32  ) port map  (clk100, gb_bus, reg_wired_or(0), reg_wired_done(0), SIODATA32_READBACK_BUS_1x, REG_SIODATA32, SIODATA32_written, open, open, SIODATA32_bEna);
    -- The register helper only matches exact addresses, so multiplayer reads
    -- still need distinct endpoints at 0x120 and 0x122.
-   iSIOMULTI0   : entity work.eProcReg_gba generic map (SIOMULTI0  ) port map  (clk100, gb_bus, SIODATA32_READBACK_BUS(15 downto 0), REG_SIOMULTI0, SIOMULTI0_written);
-   iSIOMULTI1   : entity work.eProcReg_gba generic map (SIOMULTI1  ) port map  (clk100, gb_bus, SIODATA32_READBACK_BUS(31 downto 16), REG_SIOMULTI1, SIOMULTI1_written);
+   iSIOMULTI0   : entity work.eProcReg_gba generic map (SIOMULTI0  ) port map  (clk100, gb_bus, reg_wired_or(1), reg_wired_done(1), SIODATA32_READBACK_BUS_1x(15 downto 0));
+   iSIOMULTI1   : entity work.eProcReg_gba generic map (SIOMULTI1  ) port map  (clk100, gb_bus, reg_wired_or(2), reg_wired_done(2), SIODATA32_READBACK_BUS_1x(31 downto 16), REG_SIOMULTI1, SIOMULTI1_written, open, open, SIOMULTI1_bEna);
    -- Emerald reads REG_SIOMLT_RECV as a 64-bit block. In 2-player mode slots
    -- 2 and 3 should therefore read back as 0xFFFF via a full 32-bit access at
    -- 0x124, not only through the separate 16-bit aliases.
@@ -256,26 +322,28 @@ begin
       port map (
          clk      => clk100,
          proc_bus => gb_bus,
-         Din      => REG_SIOMULTI23_READBACK,
+         wired_out => reg_wired_or(3),
+         wired_done => reg_wired_done(3),
+         Din      => REG_SIOMULTI23_READBACK_1x,
          Dout     => open,
          written  => open,
          bEna     => open
       );
-   iSIOMULTI3   : entity work.eProcReg_gba generic map (SIOMULTI3  ) port map  (clk100, gb_bus, REG_SIOMULTI23_READBACK(31 downto 16), open);
-   iSIOCNT      : entity work.eProcReg_gba generic map (SIOCNT     ) port map  (clk100, gb_bus, SIOCNT_READBACK       , REG_SIOCNT     , SIOCNT_written, SIOCNT_bEna);
-   iSIOCNT_SEND : entity work.eProcReg_gba generic map (SIOCNT_SEND) port map  (clk100, gb_bus, REG_SIOCNT_SEND_READBACK, REG_SIOCNT_SEND, SIOCNT_SEND_written, SIOCNT_SEND_bEna);
-   iSIOMLT_SEND : entity work.eProcReg_gba generic map (SIOMLT_SEND) port map  (clk100, gb_bus, REG_SIO12A_READBACK   , REG_SIOMLT_SEND_BUS, SIOMLT_SEND_written);
-   iSIODATA8    : entity work.eProcReg_gba generic map (SIODATA8   ) port map  (clk100, gb_bus, REG_SIO12A_READBACK   , REG_SIODATA8_BUS   , SIODATA8_written);
-   iRCNT        : entity work.eProcReg_gba generic map (RCNT       ) port map  (clk100, gb_bus, RCNT_READBACK         , REG_RCNT       , RCNT_written, RCNT_bEna);
-   iIR          : entity work.eProcReg_gba generic map (IR         ) port map  (clk100, gb_bus, REG_IR         , REG_IR         );
-   iJOYCNT      : entity work.eProcReg_gba generic map (JOYCNT     ) port map  (clk100, gb_bus, JOYCNT_READBACK, REG_JOYCNT_BUS, JOYCNT_written, JOYCNT_bEna);
+   iSIOMULTI3   : entity work.eProcReg_gba generic map (SIOMULTI3  ) port map  (clk100, gb_bus, reg_wired_or(4), reg_wired_done(4), REG_SIOMULTI23_READBACK_1x(31 downto 16), open);
+   iSIOCNT      : entity work.eProcReg_gba generic map (SIOCNT     ) port map  (clk100, gb_bus, reg_wired_or(5), reg_wired_done(5), SIOCNT_READBACK_1x       , REG_SIOCNT     , SIOCNT_written, open, open, SIOCNT_bEna);
+   iSIOCNT_SEND : entity work.eProcReg_gba generic map (SIOCNT_SEND) port map  (clk100, gb_bus, reg_wired_or(6), reg_wired_done(6), REG_SIOCNT_SEND_READBACK_1x, REG_SIOCNT_SEND, SIOCNT_SEND_written, open, open, SIOCNT_SEND_bEna);
+   iSIOMLT_SEND : entity work.eProcReg_gba generic map (SIOMLT_SEND) port map  (clk100, gb_bus, reg_wired_or(7), reg_wired_done(7), REG_SIO12A_READBACK_1x   , REG_SIOMLT_SEND_BUS, SIOMLT_SEND_written);
+   iSIODATA8    : entity work.eProcReg_gba generic map (SIODATA8   ) port map  (clk100, gb_bus, reg_wired_or(8), reg_wired_done(8), REG_SIO12A_READBACK_1x   , REG_SIODATA8_BUS   , bEna => SIODATA8_bEna);
+   iRCNT        : entity work.eProcReg_gba generic map (RCNT       ) port map  (clk100, gb_bus, reg_wired_or(9), reg_wired_done(9), RCNT_READBACK_1x         , REG_RCNT       , RCNT_written);
+   iIR          : entity work.eProcReg_gba generic map (IR         ) port map  (clk100, gb_bus, reg_wired_or(10), reg_wired_done(10), REG_IR_1x         , REG_IR         );
+   iJOYCNT      : entity work.eProcReg_gba generic map (JOYCNT     ) port map  (clk100, gb_bus, reg_wired_or(11), reg_wired_done(11), JOYCNT_READBACK_1x, REG_JOYCNT_BUS, JOYCNT_written, open, open, JOYCNT_bEna);
    -- JOY_RECV is hardware-owned receive data. CPU writes are ignored; reads
    -- are decoded below because they clear the receive-pending status bit.
-   iJOY_RECV    : entity work.eProcReg_gba generic map (JOY_RECV   ) port map  (clk100, gb_bus, JOY_RECV_READBACK, open, open, open);
+   iJOY_RECV    : entity work.eProcReg_gba generic map (JOY_RECV   ) port map  (clk100, gb_bus, reg_wired_or(12), reg_wired_done(12), JOY_RECV_READBACK_1x, open, open, open);
    -- JOY_TRANS is CPU write-only even though its stored word remains available
    -- to the JoyBus engine for an atomic Data Read response.
-   iJOY_TRANS   : entity work.eProcReg_gba generic map (JOY_TRANS  ) port map  (clk100, gb_bus, x"00000000", REG_JOY_TRANS_BUS, JOY_TRANS_written, JOY_TRANS_bEna);
-   iJOYSTAT     : entity work.eProcReg_gba generic map (JOYSTAT    ) port map  (clk100, gb_bus, JOYSTAT_READBACK, REG_JOYSTAT_BUS, JOYSTAT_written, JOYSTAT_bEna);
+   iJOY_TRANS   : entity work.eProcReg_gba generic map (JOY_TRANS  ) port map  (clk100, gb_bus, reg_wired_or(13), reg_wired_done(13), x"00000000", REG_JOY_TRANS_BUS, JOY_TRANS_written, open, open, JOY_TRANS_bEna);
+   iJOYSTAT     : entity work.eProcReg_gba generic map (JOYSTAT    ) port map  (clk100, gb_bus, reg_wired_or(14), reg_wired_done(14), JOYSTAT_READBACK_1x, REG_JOYSTAT_BUS, JOYSTAT_written, open, open, JOYSTAT_bEna);
 
    -- RCNT overrides SIOCNT when its top two bits select GPIO or JoyBus.
    serial_mode <= SERIAL_GPIO      when REG_RCNT(15 downto 14) = "10" else
@@ -292,9 +360,8 @@ begin
    joy_mode_enable <= '1' when serial_mode = SERIAL_JOYBUS else '0';
 
    multi_active <= '0' when multi_phase = MULTI_PHASE_IDLE else '1';
-   multi_busy_state <= multi_active;
+   multi_busy_state <= multi_active or multi_start_pending;
    multi_sending <= '1' when (multi_phase = MULTI_PHASE_PARENT_TX or multi_phase = MULTI_PHASE_CHILD_TX) else '0';
-   multi_send_pending <= '1' when multi_phase = MULTI_PHASE_CHILD_REPLY_DELAY else '0';
    multi_role_bit <= '1' when multi_role_valid = '0' else (not multi_is_parent);
    multi_id_state <= "00" when multi_id_valid = '0' else
                      "00" when multi_is_parent = '1' else
@@ -304,22 +371,13 @@ begin
    -- period. A brief SI glitch on the slave side should not be enough to flip
    -- the whole session into the parent path.
    multi_parent_observed <= '1' when si_sync = "000" and sc_sync = "111" and sd_sync = "111" else '0';
-   multi_disconnected_idle  <= '1' when multi_mode = '1' and
-                                        multi_phase = MULTI_PHASE_IDLE and
-                                        multi_role_valid = '0' and
-                                        multi_parent_observed = '0' and
-                                        sc_sync(1) = '1' else
-                               '0';
-   SIODATA32_READBACK_BUS   <= (others => '1') when multi_disconnected_idle = '1' else
-                               REG_SIODATA32_READBACK;
+   -- Receive slots power up cleared. Only a real multiplayer frame replaces
+   -- them with FFFF for missing players; disconnecting does not erase data.
+   SIODATA32_READBACK_BUS <= REG_SIODATA32_READBACK;
 
    -- SIOCNT readback is mode-specific. Hardware owns busy/error/ID and the
    -- sampled SI bit; configuration fields remain software-owned.
    SIOCNT_READBACK <=
-      -- Idle/disconnected: retain the previous no-link status behavior until
-      -- a peer is observed, while hard-wiring unused bit 15 low.
-      '0' & REG_SIOCNT(14 downto 8) & '0' & '1' & REG_SIOCNT(5 downto 0)
-      when multi_mode = '1' and multi_disconnected_idle = '1' else
       -- Multi-player: [15]=0, [14:8]=configuration, [7]=busy, [6]=error,
       -- [5:4]=ID, [3]=all-ready, [2]=SI/role, and [1:0]=baud.
       '0' & REG_SIOCNT(14 downto 8) & multi_busy_state & multi_error &
@@ -344,6 +402,7 @@ begin
    gpio_pin_readback(1) <= REG_RCNT(1) when REG_RCNT(5) = '1' else sd_sync(1);
    gpio_pin_readback(0) <= REG_RCNT(0) when REG_RCNT(4) = '1' else sc_sync(1);
    normal_sc_readback <= normal_sc_out when normal_sc_oe = '1' else sc_sync(1);
+   uart_sd_out <= not REG_SIOCNT(11);
 
    -- RCNT[13:9] are unused. The low nibble exposes the selected mode's live
    -- link-pin levels; GPIO outputs read back their programmed values.
@@ -360,12 +419,22 @@ begin
       joy_so_out & si_sync(1) & "00"
       when serial_mode = SERIAL_JOYBUS else
       REG_RCNT(15 downto 14) & "00000" & REG_RCNT(8 downto 4) &
-      so_sync(1) & si_sync(1) & sd_sync(1) & sc_sync(1);
+      '1' & si_sync(1) & uart_sd_out & sc_sync(1);
 
    JOYCNT_READBACK <= "000000000" & joy_irq_enable & "000" & joy_flags;
    JOYSTAT_READBACK <= "0000000000" & joy_status_flags & joy_tx_pending & '0' & joy_rx_pending & '0';
 
-   REG_SIO12A_READBACK <= REG_SIOMLT_SEND when multi_mode = '1' else REG_SIODATA8_READBACK;
+   -- UART reads its receive buffer, not the CPU transmit latch. With no UART
+   -- receiver implemented there is no received byte to publish.
+   REG_SIO12A_READBACK <= REG_SIOMLT_SEND when multi_mode = '1' else
+                         x"0000" when serial_mode = SERIAL_UART else
+                         -- Busy falls before the receive latch updates. Publish
+                         -- the completed byte in the same snapshot on both aliases.
+                         REG_SIODATA8_READBACK(15 downto 8) & normal_rx_data(7 downto 0)
+                         when serial_mode = SERIAL_NORMAL_8 and normal_complete = '1' and
+                              mode_changed = '0' and physical_reset = '0' and
+                              SIODATA8_bEna(0) = '0' and SIOCNT_SEND_bEna(2) = '0' else
+                         REG_SIODATA8_READBACK;
    REG_SIOCNT_SEND_READBACK <= REG_SIO12A_READBACK & SIOCNT_READBACK;
    SIO12A_word_written <= '1' when SIOCNT_SEND_written = '1' and
                                    (SIOCNT_SEND_bEna(2) = '1' or SIOCNT_SEND_bEna(3) = '1') else
@@ -431,7 +500,8 @@ begin
    si_fall  <= '1' when si_sync(2) = '1' and si_sync(1) = '0' else '0';
 
    physical_reset <= '1' when gb_bus.rst = '1' or serial_abort = '1' else '0';
-   serial_link_active <= '1' when normal_busy = '1' or link_guard_counter /= 0 else '0';
+   serial_link_active <= '1' when normal_busy = '1' or multi_active = '1' or
+                                  multi_start_pending = '1' or link_guard_counter /= 0 else '0';
 
    normal_start <= '1' when SIOCNT_written = '1' and SIOCNT_bEna(0) = '1' and
                               REG_SIOCNT(7) = '1' and normal_mode_enable = '1' and
@@ -440,7 +510,7 @@ begin
                                (SIOCNT_written = '1' and SIOCNT_bEna(0) = '1' and
                                 REG_SIOCNT(7) = '0') else '0';
    normal_tx_data <= REG_SIODATA32_READBACK when serial_mode = SERIAL_NORMAL_32 else
-                     x"000000" & REG_SIOCNT_SEND(23 downto 16) when SIO12A_word_written = '1' else
+                     x"000000" & REG_SIOCNT_SEND(23 downto 16) when SIOCNT_SEND_bEna(2) = '1' else
                      x"000000" & REG_SIODATA8_READBACK(7 downto 0);
 
    inormal : entity work.gba_serial_normal
@@ -482,6 +552,9 @@ begin
       so_oe           => joy_so_oe,
       recv_accept     => joy_recv_accept,
       recv_data       => joy_recv_data,
+      recv_bit_valid  => joy_recv_bit_valid,
+      recv_bit_index  => joy_recv_bit_index,
+      recv_bit_value  => joy_recv_bit_value,
       read_accept     => joy_read_accept,
       command_complete => joy_command_complete,
       command_kind    => joy_command_kind
@@ -492,7 +565,7 @@ begin
    process (serial_mode, physical_reset, normal_so_out, normal_so_oe,
             normal_sc_out, normal_sc_oe, multi_so_state, multi_sd_out_r,
             multi_sd_drive_state, multi_sc_out_r, multi_sc_oe_r, REG_RCNT,
-            joy_so_out, joy_so_oe)
+            joy_so_out, joy_so_oe, uart_sd_out)
    begin
       serial_so_out <= '0';
       serial_so_oe  <= '0';
@@ -540,7 +613,10 @@ begin
                serial_sc_oe  <= '1';
 
             when SERIAL_UART =>
-               null;
+               serial_so_out <= '1';
+               serial_so_oe  <= '1';
+               serial_sd_out <= uart_sd_out;
+               serial_sd_oe  <= '1';
          end case;
       end if;
    end process;
@@ -574,6 +650,10 @@ begin
       if rising_edge(clk100) then
 
          IRP_Serial <= '0';
+
+         if (serial_mode /= SERIAL_MULTI or multi_active = '1') then
+            multi_start_pending <= '0';
+         end if;
 
          -- Synchronize external inputs
          so_sync  <= so_sync(1 downto 0) & serial_so_in;
@@ -663,6 +743,7 @@ begin
                multi_role_sample_parent <= '0';
                multi_role_stable        <= 0;
                multi_phase              <= MULTI_PHASE_CHILD_WAIT_PARENT_START;
+               multi_start_pending      <= '0';
                multi_bitcount           <= 0;
                multi_cycles             <= (others => '0');
                multi_tx_reg             <= "11" & multi_local_send_word;
@@ -946,14 +1027,42 @@ begin
          -- Handle the existing multiplayer start. Normal start/cancel pulses
          -- are decoded above and sampled directly by the dedicated engine.
          -- ============================================================
+         -- Role acquisition deliberately waits for stable cable levels. If
+         -- software requested a transfer during that window, launch it once
+         -- the parent role is confirmed using the word latched at the request.
+         -- A cancellation on this edge wins over the deferred launch.
+         if (serial_mode = SERIAL_MULTI and mode_changed = '0' and
+             multi_start_pending = '1' and multi_phase = MULTI_PHASE_IDLE and
+             multi_role_valid = '1' and multi_is_parent = '1' and
+             multi_parent_observed = '1' and
+             not (SIOCNT_written = '1' and SIOCNT_bEna(0) = '1' and
+                  REG_SIOCNT(7) = '0')) then
+            multi_phase              <= MULTI_PHASE_PARENT_TX;
+            multi_start_pending      <= '0';
+            multi_bitcount           <= 0;
+            multi_cycles             <= (others => '0');
+            multi_rx_first           <= '0';
+            multi_error              <= '0';
+            multi_rx_reg             <= (others => '1');
+            multi_endcount           <= 0;
+            multi_sd_out_r           <= '0';
+            multi_slot               <= 0;
+            REG_SIODATA32_READBACK    <= (others => '1');
+            REG_SIOMULTI23_READBACK   <= (others => '1');
+         end if;
+
          if (SIOCNT_written = '1' and SIOCNT_bEna(0) = '1' and
              mode_changed = '0') then
             if (REG_SIOCNT(7) = '1') then
-               -- A child's start write is ignored by hardware; it must not
-               -- disturb a frame the parent is clocking.
+               -- A child cannot launch or disturb the parent's wire frame.
+               -- Its idle Start readback is handled separately below.
                if (serial_mode = SERIAL_MULTI and
-                   (multi_phase = MULTI_PHASE_IDLE or
-                    (multi_role_valid = '1' and multi_is_parent = '1'))) then
+                   ((multi_phase = MULTI_PHASE_IDLE and multi_role_valid = '0') or
+                    (multi_role_valid = '1' and multi_is_parent = '1')) and
+                   -- An arriving parent frame wins over a simultaneous local
+                   -- write. Do not undo the child-start transition above.
+                   not (sc_fall = '1' and multi_parent_observed = '0' and
+                        si_sync(1) = '1')) then
                   -- Multi-player transfer start
                   multi_bitcount <= 0;
                   multi_cycles   <= (others => '0');
@@ -967,7 +1076,13 @@ begin
                   -- until the real master pulls SC LOW.
                   if (multi_role_valid = '1' and multi_is_parent = '1' and multi_parent_observed = '1') then
                      multi_phase    <= MULTI_PHASE_PARENT_TX;
+                     multi_start_pending <= '0';
                      multi_sd_out_r <= '0';
+                     -- Missing-player sentinels belong to an accepted frame,
+                     -- not an ignored start with no parent/peer connection.
+                     REG_SIODATA32_READBACK  <= (others => '1');
+                     REG_SIOMULTI23_READBACK <= (others => '1');
+                     multi_slot              <= 0;
                   else
                      if (multi_role_valid = '1' and multi_is_parent = '1') then
                         multi_is_parent          <= '0';
@@ -978,14 +1093,26 @@ begin
                      end if;
                      multi_phase    <= MULTI_PHASE_IDLE;
                      multi_sd_out_r <= '1';
+                     -- No frame is clocked until a physical parent exists.
+                     -- The start request remains readable, without inventing
+                     -- an error, player ID, received data or completion IRQ.
+                     multi_start_pending <= '1';
                   end if;
 
-                  -- Reset SIODATA32 readback to all 1s (per spec)
-                  REG_SIODATA32_READBACK  <= (others => '1');
-                  REG_SIOMULTI23_READBACK <= (others => '1');
-                  multi_slot              <= 0;
-
+               elsif (serial_mode = SERIAL_MULTI and
+                      multi_phase = MULTI_PHASE_IDLE and
+                      multi_role_valid = '1' and multi_is_parent = '0' and
+                      not (sc_fall = '1' and multi_parent_observed = '0' and
+                           si_sync(1) = '1')) then
+                  -- Native GBA run3: an established idle child reads 609F
+                  -- after writing 6083 from 601F, with data/IRQ unchanged.
+                  -- Keep that request readable without changing wire state,
+                  -- ID, error or received slots. The arriving parent frame
+                  -- still owns activation and clears the pending request.
+                  multi_start_pending <= '1';
                end if;
+            else
+               multi_start_pending <= '0';
             end if;
          end if;
 
@@ -1028,7 +1155,22 @@ begin
             joy_rx_pending <= '0';
          end if;
 
-         -- A complete Data Write is committed before its status reply begins.
+         -- Native run5 exposes each partial payload in its addressed byte,
+         -- retaining the other bytes and setting no completion indication.
+         -- The engine supplies one event per qualified payload pulse.
+         if (joy_recv_bit_valid = '1' and joy_mode_enable = '1' and
+             mode_changed = '0' and physical_reset = '0') then
+            for byte_index in 0 to 3 loop
+               if (joy_recv_bit_index = std_logic_vector(to_unsigned(byte_index, 2))) then
+                  JOY_RECV_READBACK(byte_index * 8 + 7 downto byte_index * 8) <=
+                     JOY_RECV_READBACK(byte_index * 8 + 6 downto byte_index * 8) &
+                     joy_recv_bit_value;
+               end if;
+            end loop;
+         end if;
+
+         -- Full-frame validation remains authoritative and commits the word
+         -- before its status reply begins. Partial visibility never sets pending.
          if (joy_recv_accept = '1' and joy_mode_enable = '1' and
              mode_changed = '0') then
             JOY_RECV_READBACK <= joy_recv_data;
@@ -1092,56 +1234,62 @@ begin
             IRP_Serial <= '1';
          end if;
 
-         -- Low-byte Normal writes include both transfer starts and the
-         -- software-driven SO transitions used by the AGB-015 ready
-         -- handshake. Completion refreshes the guard again so a long external
-         -- clock wait still receives the full post-transfer idle window.
-         if ((normal_mode_enable = '1' and
-              ((SIOCNT_written = '1' and SIOCNT_bEna(0) = '1') or
-               normal_complete = '1')) or
-             (serial_mode = SERIAL_GPIO and
-              (RCNT_written = '1' or si_fall = '1')) or
-             (serial_mode = SERIAL_JOYBUS and si_fall = '1')) then
+         -- Keep the GBA at native speed for 250 ms after link activity.
+         -- Count control writes (including the AGB-015 ready handshake)
+         -- and pin edges even during mode changes. A Normal transfer can
+         -- wait for an external clock, so restart the guard on completion.
+         if (SIOCNT_written = '1' or RCNT_written = '1' or
+             JOYCNT_written = '1' or JOY_TRANS_written = '1' or
+             multi_active = '1' or multi_start_pending = '1' or
+             sc_rise = '1' or sc_fall = '1' or si_fall = '1' or
+             (normal_mode_enable = '1' and normal_complete = '1')) then
             link_guard_counter <= (others => '1');
          elsif (new_exact_cycle = '1' and link_guard_counter /= 0) then
             link_guard_counter <= link_guard_counter - 1;
          end if;
 
-         -- Handle direct writes to SIODATA32 and SIODATA8 registers
-         -- In multi-player mode the CPU-visible receive slots are read-only in
-         -- practice; writes to the 0x120/0x122 aliases should not overwrite the
-         -- last transfer result.
-         if (SIODATA32_written = '1' and multi_mode = '0') then
-            REG_SIODATA32_READBACK <= REG_SIODATA32;
-         end if;
-
-         if (SIOMULTI0_written = '1' and multi_mode = '0') then
-            REG_SIODATA32_READBACK(15 downto 0) <= REG_SIOMULTI0;
-         end if;
-
-         if (SIOMULTI1_written = '1' and multi_mode = '0') then
-            REG_SIODATA32_READBACK(31 downto 16) <= REG_SIOMULTI1;
+         -- SIODATA32 is writable only when both mode selectors enable Normal
+         -- 32-bit operation. GPIO/JoyBus overrides disable these writes even
+         -- if the stored SIOCNT mode bits still select Normal 32.
+         -- Merge enabled bytes only: helper shadows may contain ignored writes
+         -- or older data than the most recently received physical transfer.
+         if (serial_mode = SERIAL_NORMAL_32) then
+            if (SIODATA32_written = '1') then
+               for i in 0 to 3 loop
+                  if (SIODATA32_bEna(i) = '1') then
+                     REG_SIODATA32_READBACK(i * 8 + 7 downto i * 8) <=
+                        REG_SIODATA32(i * 8 + 7 downto i * 8);
+                  end if;
+               end loop;
+            end if;
+            if (SIOMULTI1_written = '1') then
+               for i in 0 to 1 loop
+                  if (SIOMULTI1_bEna(i) = '1') then
+                     REG_SIODATA32_READBACK(i * 8 + 23 downto i * 8 + 16) <=
+                        REG_SIOMULTI1(i * 8 + 7 downto i * 8);
+                  end if;
+               end loop;
+            end if;
          end if;
 
          if (SIOMLT_SEND_written = '1' and multi_mode = '1') then
             REG_SIOMLT_SEND <= REG_SIOMLT_SEND_BUS;
          end if;
 
-         if (SIODATA8_written = '1' and multi_mode = '0') then
-            REG_SIODATA8         <= REG_SIODATA8_BUS;
-            REG_SIODATA8_READBACK <= REG_SIODATA8_BUS;
-         end if;
-
-         -- A 32-bit CPU access at 0x128 can legally update both SIOCNT and the
-         -- 0x12A data half in one transfer. The generic register helper matches
-         -- exact addresses only, so mirror the upper half here.
-         if (SIO12A_word_written = '1') then
-            if (multi_mode = '1') then
-               REG_SIOMLT_SEND <= REG_SIOCNT_SEND(31 downto 16);
-            else
-               REG_SIODATA8          <= REG_SIOCNT_SEND(31 downto 16);
-               REG_SIODATA8_READBACK <= REG_SIOCNT_SEND(31 downto 16);
-            end if;
+         -- The register helpers at 0x128 and 0x12A have separate write
+         -- latches. Only enabled bytes override an incoming Normal-8 byte.
+         if (multi_mode = '0') then
+            for i in 0 to 1 loop
+               if SIOCNT_SEND_bEna(i + 2) = '1' then
+                  REG_SIODATA8_READBACK(i * 8 + 7 downto i * 8) <=
+                     REG_SIOCNT_SEND(i * 8 + 23 downto i * 8 + 16);
+               elsif SIODATA8_bEna(i) = '1' then
+                  REG_SIODATA8_READBACK(i * 8 + 7 downto i * 8) <=
+                     REG_SIODATA8_BUS(i * 8 + 7 downto i * 8);
+               end if;
+            end loop;
+         elsif SIO12A_word_written = '1' then
+            REG_SIOMLT_SEND <= REG_SIOCNT_SEND(31 downto 16);
          end if;
 
          multi_mode_prev <= multi_mode;
@@ -1152,6 +1300,7 @@ begin
          if (physical_reset = '1') then
             IRP_Serial              <= '0';
             multi_phase            <= MULTI_PHASE_IDLE;
+            multi_start_pending    <= '0';
             multi_is_parent        <= '0';
             multi_role_valid       <= '0';
             multi_role_sample_parent <= '0';
@@ -1164,14 +1313,13 @@ begin
             multi_cycles           <= (others => '0');
             multi_bitcount         <= 0;
             multi_sd_out_r         <= '1';
-            REG_SIODATA32_READBACK <= (others => '1');
-            REG_SIOMULTI23_READBACK <= (others => '1');
+            REG_SIODATA32_READBACK <= (others => '0');
+            REG_SIOMULTI23_READBACK <= (others => '0');
             multi_slot             <= 0;
             multi_sent             <= '0';
             multi_local_id         <= "01";
             REG_SIODATA8_READBACK  <= (others => '0');
             REG_SIOMLT_SEND        <= (others => '0');
-            REG_SIODATA8           <= (others => '0');
             joy_irq_enable         <= '0';
             joy_flags              <= (others => '0');
             joy_status_flags       <= (others => '0');

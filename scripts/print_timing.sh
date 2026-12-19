@@ -10,113 +10,146 @@ FMAX_FILE="${2:-}"
 if [ -z "$STA_FILE" ] || [ ! -f "$STA_FILE" ]; then
   echo "=== Timing Summary ==="
   echo "  (sta.summary not found)"
-  exit 0
+  exit 1
 fi
 
 echo "=== Timing Summary ==="
 echo ""
 
-# Parse per-clock worst setup slack (across all corners) and overall worst hold slack.
-# Also track worst TNS.
-awk '
-  function short_clock(raw,    c) {
-    # Extract clock name from single quotes
-    match(raw, /'"'"'[^'"'"']+'"'"'/)
-    c = substr(raw, RSTART+1, RLENGTH-2)
-    # Shorten PLL paths to readable names
-    if (c ~ /sys_pll/)   return "sys_pll"
-    if (c ~ /vid_pll/)   return "vid_pll"
-    if (c ~ /audio_pll/) return "audio_pll"
-    # Strip ic| prefix and trailing noise
-    gsub(/^ic\|/, "", c)
+# Preserve PLL output identities in both the STA and Fmax tables.
+clock_names='
+  function short_clock(c) {
+    if (c ~ /sys_pll/) {
+      if (c ~ /general\[0\]/) return "clk_gba_6x"
+      if (c ~ /general\[1\]/) return "clk_sdram_phase"
+      if (c ~ /general\[2\]/) return "clk_vid"
+      if (c ~ /general\[3\]/) return "clk_vid_90"
+      if (c ~ /general\[4\]/) return "clk_gba_native"
+      if (c ~ /general\[5\]/) return "clk_gba_fast"
+    }
+    if (c ~ /audio_pll/ && c ~ /general\[0\]/) return "audio_pll"
+    if (c ~ /audio_pll/ && c ~ /general\[1\]/) return "audio_pll_x2"
+    sub(/^ic\|/, "", c)
     return c
   }
+'
 
-  function corner(raw,    c) {
-    c = raw
-    sub(/^Type *: */, "", c)
-    sub(/ Model .*/, "", c)
-    return c
+# A Quartus timing record consists of a Type, Slack and TNS line. Check every
+# record, including recovery, removal and minimum pulse width.
+awk "$clock_names"'
+  BEGIN {
+    checks[1]="Setup"; checks[2]="Hold"; checks[3]="Recovery"
+    checks[4]="Removal"; checks[5]="Minimum Pulse Width"
+    for (i = 1; i <= 5; i++) known[checks[i]] = 1
+    split("gba_exec_native gba_exec_fast clk_gba_native clk_gba_fast clk_gba_6x sdram_clk clk_vid clk_74a bridge_spiclk audio_pll audio_pll_x2", required)
   }
 
-  /^Type/ { type_line = $0; next }
+  # Quartus closes the report with a divider. A truncated file can end
+  # between two otherwise complete records in the final corner.
+  /^---+[[:space:]]*$/ && records { complete = 1 }
+
+  /^Type/ {
+    if (record != "" || complete) invalid = 1
+    record = $0
+    corner = $0
+    sub(/^Type *: */, "", corner)
+    sub(/ Model .*/, "", corner)
+    if (corner !~ /^(Slow|Fast) 1100mV (0C|85C)$/ ||
+        split($0, parts, /\047/) != 3 || parts[2] == "" || parts[3] !~ /^[[:space:]]*$/)
+      invalid = 1
+    check = parts[1]
+    sub(/^.* Model /, "", check)
+    sub(/ +$/, "", check)
+    if (!(check in known) || duplicate[check,corner,parts[2]]++) invalid = 1
+    # Keep full PLL names here. The oscillator and its output counter
+    # share a short display name in the pulse-width table.
+    coverage[check,parts[2]]++
+    clk = short_clock(parts[2])
+    have_slack = 0
+    next
+  }
 
   /^Slack/ {
     sub(/^Slack *: */, "")
+    if (record == "" || have_slack || $0 !~ /^[-+]?[0-9]+([.][0-9]+)?[[:space:]]*$/) invalid = 1
     slack = $0 + 0
-    clk = short_clock(type_line)
-
-    if (type_line ~ /Model Setup/) {
-      # Track per-clock worst setup
-      if (!(clk in ws) || slack < ws[clk]) {
-        ws[clk] = slack
-        ws_corner[clk] = corner(type_line)
-      }
-      # Track overall worst setup
-      if (global_ws == "" || slack < global_ws) {
-        global_ws = slack
-        global_ws_clk = clk
-        global_ws_corner = corner(type_line)
-      }
-      # Track overall best setup
-      if (global_bs == "" || slack > global_bs) {
-        global_bs = slack
-        global_bs_clk = clk
-        global_bs_corner = corner(type_line)
-      }
-    }
-
-    if (type_line ~ /Model Hold/) {
-      if (global_wh == "" || slack < global_wh) {
-        global_wh = slack
-        global_wh_clk = clk
-        global_wh_corner = corner(type_line)
-      }
-    }
-
-    type_line = ""
+    have_slack = 1
+    next
   }
 
   /^TNS/ {
     sub(/^TNS *: */, "")
+    if (record == "" || !have_slack || $0 !~ /^[-+]?[0-9]+([.][0-9]+)?[[:space:]]*$/) invalid = 1
     tns = $0 + 0
-    if (global_wtns == "" || tns < global_wtns) global_wtns = tns
+    if (slack < 0 || tns < 0) {
+      printf "  %s\n  Slack %.3f ns, TNS %.3f ns\n", record, slack, tns
+      failed = 1
+    }
+    if (records == 0 || tns < worst_tns) worst_tns = tns
+    records++
+    if (!seen[check,corner]++) corners[check]++
+    timed[check,clk] = 1
+    if (!(check in worst) || slack < worst[check]) {
+      worst[check] = slack
+      worst_clk[check] = clk
+      worst_corner[check] = corner
+    }
+    if (check == "Setup" && (!(clk in ws) || slack < ws[clk])) {
+      ws[clk] = slack
+      ws_corner[clk] = corner
+    }
+    record = ""
   }
 
   END {
-    if (global_ws == "") { print "  No timing data found"; exit }
-
-    printf "  %-14s %+8.3f ns  %-12s (%s)\n", "Setup worst:", global_ws, global_ws_clk, global_ws_corner
-    printf "  %-14s %+8.3f ns  %-12s (%s)\n", "Setup best:", global_bs, global_bs_clk, global_bs_corner
-    printf "  %-14s %+8.3f ns  %-12s (%s)\n", "Hold worst:", global_wh, global_wh_clk, global_wh_corner
-    printf "  %-14s %+8.3f ns\n", "TNS worst:", global_wtns
-
+    if (invalid || record != "" || !complete) {
+      print "  Missing, incomplete or malformed timing data."
+      exit 1
+    }
+    # The Cyclone V project analyzes fast and slow models at 0 C and 85 C.
+    for (i = 1; i <= 5; i++) {
+      k = checks[i]
+      if (corners[k] < 4) {
+        printf "  Incomplete %s timing data (%d of 4 corners).\n", k, corners[k]
+        failed = 1
+      } else {
+        printf "  %-26s %+8.3f ns  %-16s (%s)\n", k " worst", worst[k], worst_clk[k], worst_corner[k]
+      }
+    }
+    for (key in coverage) {
+      if (coverage[key] != 4) {
+        split(key, fields, SUBSEP)
+        printf "  Incomplete %s coverage for %s (%d of 4 corners).\n", fields[1], fields[2], coverage[key]
+        failed = 1
+      }
+    }
+    # A removed clock can disappear from every corner simultaneously.
+    for (i = 1; i <= 2; i++)
+      for (j in required)
+        if (!timed[checks[i],required[j]]) {
+          printf "  Missing %s clock in %s.\n", required[j], checks[i]
+          failed = 1
+        }
+    printf "  %-26s %+8.3f ns\n", "TNS worst", worst_tns
     printf "\n  Per-clock worst setup:\n"
     for (c in ws)
-      printf "    %-14s %+8.3f ns  (%s)\n", c, ws[c], ws_corner[c]
-
-    if (global_ws + 0 < 0)
-      printf "\n  *** TIMING NOT MET ***\n"
-    else
-      printf "\n  Timing met.\n"
+      printf "    %-16s %+8.3f ns  (%s)\n", c, ws[c], ws_corner[c]
+    if (failed) {
+      print "\n  *** TIMING NOT MET ***"
+      exit 1
+    }
+    printf "\n  Timing met across %d checks.\n", records
   }
 ' "$STA_FILE"
 
-# Print Fmax summary if available
 if [ -n "$FMAX_FILE" ] && [ -f "$FMAX_FILE" ]; then
   echo ""
   echo "  Fmax by clock domain:"
-  awk -F';' '
+  awk -F";" "$clock_names"'
     /MHz/ && NF >= 4 {
       fmax = $2; gsub(/^ +| +$/, "", fmax)
       clock = $4; gsub(/^ +| +$/, "", clock)
-      # Shorten PLL paths
-      if (clock ~ /sys_pll/)   clock = "sys_pll"
-      else if (clock ~ /vid_pll/)   clock = "vid_pll"
-      else if (clock ~ /audio_pll/ && clock ~ /general\[0\]/) clock = "audio_pll"
-      else if (clock ~ /audio_pll/ && clock ~ /general\[1\]/) clock = "audio_pll_x2"
-      else { gsub(/^ic\|/, "", clock) }
-      printf "    %-16s %s\n", clock, fmax
+      printf "    %-16s %s\n", short_clock(clock), fmax
     }
   ' "$FMAX_FILE"
 fi

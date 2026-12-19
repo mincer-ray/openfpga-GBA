@@ -4,7 +4,6 @@ package require ::quartus::flow
 set base_dir [pwd]
 
 project_open -revision ap_core src/fpga/build/gba_pocket.qpf
-set_global_assignment -name NUM_PARALLEL_PROCESSORS 4
 execute_flow -compile
 project_close
 
@@ -12,10 +11,6 @@ project_close
 cd $base_dir
 
 # Run custom STA report for detailed timing path analysis.
-file mkdir build_output/reports
 post_message "Running custom STA report..."
-if {[catch {qexec "quartus_sta -t scripts/sta_custom_report.tcl"} result]} {
-    post_message -type warning "Custom STA report failed: $result"
-} else {
-    post_message "Custom STA completed successfully."
-}
+qexec "quartus_sta -t scripts/sta_custom_report.tcl"
+post_message "Custom STA completed successfully."

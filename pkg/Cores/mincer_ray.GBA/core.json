@@ -14,7 +14,7 @@
     },
     "framework": {
       "target_product": "Analogue Pocket",
-      "version_required": "1.1",
+      "version_required": "1.2",
       "sleep_supported": true,
       "dock": {
         "supported": true,
@@ -22,7 +22,7 @@
       },
       "hardware": {
         "link_port": true,
-        "cartridge_adapter": 0
+        "cartridge_adapter": "0x41010000"
       }
     },
     "cores": [

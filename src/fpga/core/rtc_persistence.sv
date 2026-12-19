@@ -31,23 +31,27 @@ module rtc_persistence (
     wire loader_is_save = loader_addr[27:24] == 4'h0;
     wire loader_is_rtc  = loader_addr[27:24] == 4'h1;
     wire [23:0] loader_offset = loader_addr[23:0];
-    wire [23:0] legacy_offset = loader_offset - save_size;
+    // A save can arrive before its ROM. Keep both possible footer windows
+    // separate until the ROM has established which one is outside save data.
+    localparam [1:0] SIDECAR = 2'd0, FOOTER_64K = 2'd1, FOOTER_128K = 2'd2;
+    wire [1:0] legacy_bank = save_size == 24'h02_0000 ? FOOTER_128K : FOOTER_64K;
     wire sidecar_accept = loader_accept && loader_is_rtc &&
         loader_offset < 24'd16 && !loader_offset[0];
-    wire legacy_accept = loader_accept && loader_is_save &&
-        loader_offset >= save_size && loader_offset < save_size + 24'd16 &&
-        !legacy_offset[0];
-    wire [2:0] accepted_index = legacy_accept ?
-        legacy_offset[3:1] : loader_offset[3:1];
+    wire legacy_accept = loader_accept && loader_is_save && !loader_offset[0] &&
+        (loader_offset[23:4] == 20'h01000 || loader_offset[23:4] == 20'h02000);
+    wire [2:0] accepted_index = loader_offset[3:1];
 
     // The seen masks, rather than RAM contents, define completeness. Repeated
     // writes intentionally overwrite the same word so validation observes the
     // final accepted value.
     reg [7:0] sidecar_seen;
-    reg [7:0] legacy_seen;
-    (* ramstyle = "M10K, no_rw_check" *) reg [15:0] record_ram [0:15];
-    wire [3:0] record_write_addr = {legacy_accept, accepted_index};
-    reg  [3:0] record_read_addr;
+    reg [7:0] legacy64_seen, legacy128_seen;
+    wire [7:0] legacy_seen = legacy_bank == FOOTER_128K ? legacy128_seen : legacy64_seen;
+    (* ramstyle = "M10K, no_rw_check" *) reg [15:0] record_ram [0:23];
+    wire [1:0] write_bank = sidecar_accept ? SIDECAR :
+                            loader_offset[17] ? FOOTER_128K : FOOTER_64K;
+    wire [4:0] record_write_addr = {write_bank, accepted_index};
+    reg  [4:0] record_read_addr;
     reg [15:0] record_read_data;
 
     always @(posedge clk) begin
@@ -110,7 +114,7 @@ module rtc_persistence (
     localparam [3:0] V_DONE    = 4'd5;
 
     reg [3:0] state;
-    reg bank;
+    reg [1:0] bank;
     reg [2:0] word_index;
     reg [31:0] scratch_timestamp;
     reg [41:0] scratch_savedtime;
@@ -126,30 +130,33 @@ module rtc_persistence (
     always @(posedge clk) begin
         if (!reset_n) begin
             sidecar_seen <= 8'd0;
-            legacy_seen <= 8'd0;
+            legacy64_seen <= 8'd0;
+            legacy128_seen <= 8'd0;
             sidecar_record_valid <= 1'b0;
             legacy_record_valid <= 1'b0;
             loaded_timestamp <= 32'd0;
             loaded_savedtime <= 42'd0;
             load_complete <= 1'b0;
             state <= V_IDLE;
-            bank <= 1'b0;
+            bank <= SIDECAR;
             word_index <= 3'd0;
-            record_read_addr <= 4'd0;
+            record_read_addr <= 5'd0;
             scratch_timestamp <= 32'd0;
             scratch_savedtime <= 42'd0;
             scratch_format_error <= 1'b0;
         end else begin
             if (sidecar_accept)
                 sidecar_seen[accepted_index] <= 1'b1;
-            if (legacy_accept)
-                legacy_seen[accepted_index] <= 1'b1;
+            if (legacy_accept && write_bank == FOOTER_64K)
+                legacy64_seen[accepted_index] <= 1'b1;
+            if (legacy_accept && write_bank == FOOTER_128K)
+                legacy128_seen[accepted_index] <= 1'b1;
 
             case (state)
                 V_IDLE: if (finalize_load) begin
-                    bank <= 1'b0;
+                    bank <= SIDECAR;
                     word_index <= 3'd0;
-                    record_read_addr <= 4'd0;
+                    record_read_addr <= 5'd0;
                     scratch_timestamp <= 32'd0;
                     scratch_savedtime <= 42'd0;
                     scratch_format_error <= 1'b0;
@@ -182,16 +189,16 @@ module rtc_persistence (
                 end
 
                 V_CHECK: begin
-                    if (!bank) begin
+                    if (bank == SIDECAR) begin
                         sidecar_record_valid <= sidecar_seen == 8'hFF && scratch_valid;
                         // Keep the sidecar candidate directly in the selected
                         // output bank. A valid legacy candidate may overwrite
                         // it later; otherwise V_SELECT retains it or falls back.
                         loaded_timestamp <= scratch_timestamp;
                         loaded_savedtime <= scratch_savedtime;
-                        bank <= 1'b1;
+                        bank <= legacy_bank;
                         word_index <= 3'd0;
-                        record_read_addr <= 4'h8;
+                        record_read_addr <= {legacy_bank, 3'd0};
                         scratch_timestamp <= 32'd0;
                         scratch_savedtime <= 42'd0;
                         scratch_format_error <= 1'b0;

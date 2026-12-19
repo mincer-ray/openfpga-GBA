@@ -44,6 +44,7 @@ module dc_blocker
         output logic [15:0] dout          // Output data signal
     );
 
+    reg [39:0] x1 = 0, y = 0;
     // Pad the input signal with zeros
     wire [39:0] x  = {din[15], din, 23'd0};
     // Subtract previous input sample from current input sample
@@ -52,9 +53,6 @@ module dc_blocker
     wire [39:0] y1 = y - (sample_rate ? {{10{y[39]}}, y[39:10]} : {{09{y[39]}}, y[39:09]});
     // Subtract difference between previous input and output sample from current input sample
     wire [39:0] y0 = x0 - x1 + y1;
-
-    // Registers to store previous input and output samples
-    reg  [39:0] x1, y;
 
     always @(posedge clk) begin
         if(ce) begin

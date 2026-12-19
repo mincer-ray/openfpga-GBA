@@ -7,7 +7,7 @@
 
 # Save working directory BEFORE project_open changes it
 set base_dir [pwd]
-set project_path "$base_dir/src/fpga/build/ap_core"
+set project_path "$base_dir/src/fpga/build/gba_pocket.qpf"
 set report_dir   "$base_dir/build_output/reports"
 
 file mkdir $report_dir
@@ -17,7 +17,7 @@ post_message "Project        : $project_path"
 post_message "Report output  : $report_dir"
 
 # Open project and set up timing analysis
-project_open $project_path
+project_open -revision ap_core $project_path
 create_timing_netlist
 read_sdc
 update_timing_netlist
@@ -83,6 +83,35 @@ report_timing -hold -npaths 40 -detail full_path \
 
 post_message "Generating clock Fmax summary..."
 report_clock_fmax_summary -file $out_sum
+
+# Report the two phase-dependent multicycle paths in core_constraints.sdc
+# for each speed. The EWRAM request has three service periods to settle,
+# and ROM cache metadata has two. Hold checks use the coincident edge.
+set phase_dir "$report_dir/phase"
+file mkdir $phase_dir
+foreach corner {8_slow_1100mv_85c 8_slow_1100mv_0c MIN_fast_1100mv_0c MIN_fast_1100mv_85c} {
+    set_operating_conditions $corner
+    set capture [get_registers { \
+        *ewram_service|native_ena* *ewram_service|native_rnw* \
+        *ewram_service|native_addr* *ewram_service|native_din* *ewram_service|native_be* \
+    }]
+    set cache [get_registers {*imemorymux_extern|cache_next*}]
+    if {![get_collection_size $capture] || ![get_collection_size $cache]} {
+        error "Missing EWRAM capture or ROM cache registers at $corner"
+    }
+    foreach mode {gba_exec_native gba_exec_fast} {
+        set execution [get_clocks $mode]
+        if {[get_collection_size $execution] != 1} {
+            error "Expected one $mode clock at $corner"
+        }
+        foreach check {-setup -hold} {
+            report_timing $check -from_clock $execution -to $capture -npaths 5 \
+                -detail summary -file "$phase_dir/$corner.$mode.capture$check.rpt"
+            report_timing $check -from $cache -to_clock $execution -npaths 5 \
+                -detail summary -file "$phase_dir/$corner.$mode.cache$check.rpt"
+        }
+    }
+}
 
 # Verify outputs
 foreach f [list \

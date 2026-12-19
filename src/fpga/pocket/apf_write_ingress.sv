@@ -39,7 +39,9 @@ module apf_write_ingress #(
   reg prev_bridge_wr = 1'b0;
   reg prev_completion_request = 1'b0;
   reg fence_pending = 1'b0;
+  // synthesis translate_off
   reg fence_enqueued = 1'b0;
+  // synthesis translate_on
 
   wire bridge_region_valid = bridge_addr[31:28] == 4'h1 ||
                              bridge_addr[31:28] == 4'h2 ||
@@ -69,15 +71,17 @@ module apf_write_ingress #(
 
     if (completion_rise)
       fence_pending <= 1'b1;
-    if (enqueue_fence) begin
+    if (enqueue_fence)
       fence_pending <= 1'b0;
-      fence_enqueued <= 1'b1;
-    end
 
     // synthesis translate_off
+    if (!completion_request)
+      fence_enqueued <= 1'b0;
+    else if (enqueue_fence)
+      fence_enqueued <= 1'b1;
     if (bridge_write_start && fifo_full)
       $fatal(1, "APF ingress overflow at address %08x", bridge_addr);
-    if (bridge_write_start && fence_enqueued)
+    if (bridge_write_start && completion_request && fence_enqueued)
       $fatal(1, "APF startup write arrived after completion fence: %08x", bridge_addr);
     // synthesis translate_on
   end

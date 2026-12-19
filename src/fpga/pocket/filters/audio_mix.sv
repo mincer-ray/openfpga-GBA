@@ -57,7 +57,7 @@ module audio_mix
             endcase
 
             // if the highest bit of att is set, set a3 to 0 (Mute) else shift a2 right by att and store in a3
-            a3 <= (att[4]) ? 0 : a2 >>> att[3:0];
+            a3 <= att[4] ? 17'sd0 : a2 >>> att[3:0];
 
             // Clamping
             out <= ^a3[16:15] ? {a3[16],{15{a3[15]}}} : a3[15:0];  // clamp the upper 16 bits of a3 and store in out

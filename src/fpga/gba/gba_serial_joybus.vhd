@@ -36,6 +36,13 @@ entity gba_serial_joybus is
       so_out            : out std_logic := '1';
       so_oe             : out std_logic := '0';
 
+      -- Partial Data Write visibility is independent of completion. Each
+      -- qualified payload pulse shifts one bit into the selected existing
+      -- receive byte. The register owner must not set pending/IRQ here.
+      recv_bit_valid    : out std_logic := '0';
+      recv_bit_index    : out std_logic_vector(1 downto 0) := "00";
+      recv_bit_value    : out std_logic := '0';
+
       -- A Data Write word is accepted only after the command, all four
       -- payload bytes, and the host stop have been validated.  Bytes arrive
       -- least-significant first and are reordered into the CPU word here.
@@ -104,6 +111,13 @@ architecture arch of gba_serial_joybus is
    signal rx_high_count         : integer range 0 to RX_MAX_CELL_CLK100 + 1 := 0;
    signal rx_bit_count          : integer range 0 to 39 := 0;
    signal rx_shift              : std_logic_vector(39 downto 0) := (others => '0');
+   -- The last validated falling-to-falling cell provides a midpoint for
+   -- early payload visibility, before the next falling edge exists. Native
+   -- run5 establishes the resulting byte shifts for complete 16/48-of-64
+   -- pulses, including a final pulse with no following fall. It does not
+   -- establish the exact hardware publication edge or arbitrary pulse limits.
+   -- Keep the established ratio decoder authoritative for full acceptance.
+   signal rx_previous_cell      : integer range 0 to RX_MAX_CELL_CLK100 := 0;
    signal command_latched       : std_logic_vector(7 downto 0) := (others => '0');
 
    signal native_count          : integer range 0 to RECOVERY_IDLE_NATIVE_TICKS - 1 := 0;
@@ -147,6 +161,7 @@ begin
          -- last value so the consuming register block has the whole cycle to
          -- sample them.
          recv_accept      <= '0';
+         recv_bit_valid   <= '0';
          command_complete <= '0';
          si_previous      <= si_in;
 
@@ -156,6 +171,9 @@ begin
             rx_high_count   <= 0;
             rx_bit_count    <= 0;
             rx_shift        <= (others => '0');
+            rx_previous_cell <= 0;
+            recv_bit_index  <= "00";
+            recv_bit_value  <= '0';
             command_latched <= (others => '0');
             native_count    <= 0;
             feedback_count  <= 0;
@@ -195,6 +213,26 @@ begin
                         native_count <= 0;
                         state        <= STATE_RECOVER;
                      else
+                        -- A byte keeps its previous contents and shifts as
+                        -- payload pulses arrive. The short pulse after an
+                        -- incomplete payload is consequently another data1.
+                        -- This event changes visibility only: the parser still
+                        -- validates the entire cell at its next falling edge.
+                        if (command_latched = JOYBUS_OPCODE_WRITE and
+                            rx_bit_count >= 8 and rx_previous_cell /= 0) then
+                           recv_bit_valid <= '1';
+                           case (rx_bit_count - 8) / 8 is
+                              when 0 => recv_bit_index <= "00";
+                              when 1 => recv_bit_index <= "01";
+                              when 2 => recv_bit_index <= "10";
+                              when others => recv_bit_index <= "11";
+                           end case;
+                           if (rx_low_count < rx_previous_cell / 2) then
+                              recv_bit_value <= '1';
+                           else
+                              recv_bit_value <= '0';
+                           end if;
+                        end if;
                         rx_high_count <= 1;
                         state         <= STATE_RX_HIGH;
                      end if;
@@ -223,6 +261,7 @@ begin
                            decoded_bit := '0';
                         end if;
 
+                        rx_previous_cell <= rx_low_count + rx_high_count;
                         shifted_rx := rx_shift(38 downto 0) & decoded_bit;
                         rx_shift   <= shifted_rx;
                         rx_low_count  <= 1;

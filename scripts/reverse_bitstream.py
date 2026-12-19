@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Reverse bits in each byte of an RBF file for Analogue Pocket."""
+from pathlib import Path
 import sys
+from tempfile import NamedTemporaryFile
 
 
-def reverse_byte(b):
-    return int(f'{b:08b}'[::-1], 2)
+BIT_REVERSE = bytes(int(f'{b:08b}'[::-1], 2) for b in range(256))
 
 
 def main():
@@ -12,13 +13,21 @@ def main():
         print(f"Usage: {sys.argv[0]} input.rbf output.rbf_r")
         sys.exit(1)
 
-    with open(sys.argv[1], 'rb') as f:
-        data = f.read()
+    source, output = map(Path, sys.argv[1:])
+    data = source.read_bytes()
+    if not data:
+        sys.exit("Refusing to package an empty bitstream")
 
-    reversed_data = bytes(reverse_byte(b) for b in data)
-
-    with open(sys.argv[2], 'wb') as f:
-        f.write(reversed_data)
+    # A failed write must leave the last passing package usable.
+    with NamedTemporaryFile(dir=output.parent, delete=False) as temp:
+        staged = Path(temp.name)
+        try:
+            temp.write(data.translate(BIT_REVERSE))
+            temp.close()
+            staged.chmod(source.stat().st_mode & 0o666)
+            staged.replace(output)
+        finally:
+            staged.unlink(missing_ok=True)
 
     print(f"Reversed {len(data)} bytes: {sys.argv[1]} -> {sys.argv[2]}")
 

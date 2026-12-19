@@ -2,25 +2,35 @@
 
 [![Latest Release](https://img.shields.io/github/v/tag/mincer-ray/openfpga-GBA?label=latest)](https://github.com/mincer-ray/openfpga-GBA/releases/latest) [![Downloads](https://img.shields.io/github/downloads/mincer-ray/openfpga-GBA/total)](https://github.com/mincer-ray/openfpga-GBA/releases) [![Platform](https://img.shields.io/badge/platform-Analogue%20Pocket-blue)](https://openfpga-library.github.io/analogue-pocket/)
 
-LLM assisted port of [MiSTer GBA core](https://github.com/MiSTer-devel/GBA_MiSTer)
+From [MiSTer GBA core](https://github.com/MiSTer-devel/GBA_MiSTer) at the `accuracy` branch
 
 ## Features
 
+- **Accuracy from MiSTer**
+- **Save States**
+- **Fast Forward + Audio (Bound to Y button)**
+- **Button Turbo (Bound to X button)**
+- **Cartridge Play** - load a cartridge from the pocket slot with all core features enabled
+- **Automatic RTC and Rumble**
+- **Link Cable** - 2/3/4p Multiplayer, GCN link, GBA wireless, Single Pak download
 - **Filters**
 - **Color correction** — GBA 2.2, GBA 1.6, NDS 1.6, VBA 1.4
-- **Save States**
-- **Fast Forward (Bound to Y button)**
-- **Button Turbo (Bound to X button)**
-- **RTC**
-- **Link Cable** - 2/3/4p Multiplayer, GCN link, GBA wireless, Single Pak download
-- **Rumble (DS Rumble Pak)**
+
+## Accuracy
+
+This is a port of the MiSTer accuracy branch and produces competitive scores in most GBA test suites
 
 ## Fast Forward
 
-You can change fast forward behavior with the "Fast Forward Render" setting in the menu. Choices are:
+Fast forward is locked at 2x max speed. You can toggle fast forward button behavior (toggle or hold) in the pocket menu. You also toggle fast forward audio (chipmunk audio) enabled or disabled.
 
-- Fastest: core runs as fast as possible, highest possible fast forward speed but can show tearing/mixed/corrupted frames in some games.
-- Stable: wait for full frames. video during fast forward is MUCH more stable, however max fast forward speed is decreased.
+## RTC/Rumble/Romhacks
+
+The core automatically detects RTC and Rumble on any game including romhacks.
+
+## Color Correction
+
+![The same Golden Sun scene with color correction off and with each of the four presets](assets/color-correction.gif)
 
 ## RTC and Save Compatibility
 
@@ -36,19 +46,6 @@ For save files produced by older releases, the following tools might be able to 
 - [mGBA](https://mgba.io/) — The built-in Save Converter tool (Tools → Save Converter) can export saves with RTC data stripped. Requires mGBA v0.10.3 or later.
 - [save-file-converter](https://github.com/euan-forrester/save-file-converter) — A web-based tool that can convert and resize save files across many retro formats.
 
-## **FORCE QUIRK**
-At the moment there only seems to be 1 romhack that needs this feature. If you are trying to play Unbound keep reading, otherwise PLEASE ignore this feature.
-
-— Manually enables RTC for ROMs that aren't in the database. This is useful for ROM hacks that add RTC support to games that don't normally use it. Make sure to enable this on first load of the hack, ideally as soon as possible during the bios display to avoid any issues with initializing the save. **USE WITH CAUTION:** enabling this on a game that doesn't actually use RTC can cause crashes or glitches.
-### **⚠️WARNING: Forced RTC setting persists across games! Remember to turn it off before loading a game that doesn't need it⚠️**
-### **⚠️WARNING: Do not enable this setting unless you are playing a romhack that needs it⚠️**
-
-## Accuracy
-
-This core more or less replicates the current accuracy of the MiSTer GBA core master branch. The features that were cut to fit the smaller FPGA were convenience features, not accuracy-related logic. It scores similarly to the MiSTer core in the mGBA test suite. If you encounter a game that works on MiSTer but not here, please open an issue.
-
-Note: MiSTer core has an accuracy branch! A few of those changes have made it into this port but due to it not supporting fast forward (never coming due to technical limitations) or link port (probably coming) I've kinda stalled on that branch for the time being. I'm considering maybe splitting into 2 cores, but probably we just need to wait for the MiSTer devs to finish before really committing to that plan. The regular MiSTer core works well enough for now.
-
 ## Installation
 
 The core should be available on pocket manager apps, or you can install manually:
@@ -59,10 +56,6 @@ The core should be available on pocket manager apps, or you can install manually
 3. Place your ROMs and `gba_bios.bin` in `/Assets/gba/common/`
 
 ## Known Issues
-
-- **Fast forward speed varies by game** — Games that make heavy use of the GBA's slower external RAM will not fast-forward as quickly as games that primarily use internal RAM. This is most noticeable with the Classic NES Series titles.
-
-- **Fast forward creates visible screen tearing** — Nothing i can do about this for the time being. Would need a frame buffer.
 
 - **64MB Video carts do not work** you cant watch shrek, shrek 2, or shark tale =(
 

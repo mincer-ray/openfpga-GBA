@@ -20,6 +20,7 @@ src/fpga/**/*.summary
 src/fpga/build/ap_core_assignment_defaults.qdf
 src/fpga/build/c5_pin_model_dump.txt
 src/fpga/apf/build_id.mif
+src/fpga/build/apf/build_id.mif
 
 # Logs
 *.log
@@ -37,4 +38,6 @@ reference/*
 # Random note junk
 stresstest.txt
 /docs
+/tests
+/sim
 Plan.md

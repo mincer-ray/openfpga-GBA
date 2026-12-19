@@ -5,7 +5,7 @@ use IEEE.numeric_std.all;
 entity gba_gpu_colorshade is
    port 
    (
-      clk100               : in    std_logic;  
+      clk100               : in    std_logic;
       
       shade_mode           : in    std_logic_vector(2 downto 0); -- 0 = off, 1..4 modes
 
@@ -293,7 +293,7 @@ begin
 
          -- clock 1 - lookup linear color
          pixel_1_x    <= pixel_in_x;   
-         pixel_1_2x   <= pixel_in_2x;   
+         pixel_1_2x   <= pixel_in_2x;
          pixel_1_y    <= pixel_in_y;   
          pixel_1_addr <= pixel_in_addr;
          pixel_1_we   <= pixel_in_we;
@@ -304,7 +304,7 @@ begin
          
          -- clock 2 - precalc shades
          pixel_2_x    <= pixel_1_x;   
-         pixel_2_2x   <= pixel_1_2x;   
+         pixel_2_2x   <= pixel_1_2x;
          pixel_2_y    <= pixel_1_y;   
          pixel_2_addr <= pixel_1_addr;
          pixel_2_we   <= pixel_1_we;
@@ -331,8 +331,8 @@ begin
          shade_linear(3) <=  (shade_precalc(3, 1) + shade_precalc(3, 2) + shade_precalc(3, 3)) / 1024;
          
          -- clock 4 - clip
-         pixel_4_x    <= pixel_3_x;   
-         pixel_4_2x   <= pixel_3_2x;   
+         pixel_4_x    <= pixel_3_x;
+         pixel_4_2x   <= pixel_3_2x;
          pixel_4_y    <= pixel_3_y;   
          pixel_4_addr <= pixel_3_addr;
          pixel_4_we   <= pixel_3_we;

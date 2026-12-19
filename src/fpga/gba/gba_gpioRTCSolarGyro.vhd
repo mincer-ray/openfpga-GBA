@@ -8,11 +8,14 @@ use work.pReg_savestates.all;
 entity gba_gpioRTCSolarGyro is
    port 
    (
-      clk100               : in     std_logic; 
+      clk1x                : in     std_logic; 
+      ff_elapsed           : in     unsigned(7 downto 0) := to_unsigned(1, 8);
       reset                : in     std_logic;
       GBA_on               : in     std_logic;
       
-      savestate_bus        : inout  proc_bus_gb_type;
+      savestate_bus        : in    proc_bus_gb_type;
+      ss_wired_out         : out   std_logic_vector(proc_buswidth-1 downto 0) := (others => '0');
+      ss_wired_done        : out   std_logic;
       
       GPIO_readEna         : in     std_logic;                     -- request pulse coming together with address
       GPIO_done            : out    std_logic := '0';              -- pulse for 1 clock cycle when read value in Din is valid
@@ -20,9 +23,10 @@ entity gba_gpioRTCSolarGyro is
       GPIO_Dout            : in     std_logic_vector(3 downto 0);  --
       GPIO_writeEna        : in     std_logic;                     -- request pulse coming together with address, no response required
       GPIO_addr            : in     std_logic_vector(1 downto 0);  -- 0..2 for 0x80000C4..0x80000C8
-      GPIO_readable        : out    std_logic;                     -- read-enable bit (0x80000C8 bit 0): 0 = reads return ROM data
+   
+      GPIO_readable        : out    std_logic;
 
-      vblank_trigger       : in     std_logic;  
+      RTC_title_reset      : in     std_logic := '0';              -- new cartridge, independent of game reset and Memories
       RTC_timestampNew     : in     std_logic;                     -- new current timestamp from system
       RTC_timestampIn      : in     std_logic_vector(31 downto 0); -- timestamp in seconds, current time
       RTC_timestampSaved   : in     std_logic_vector(31 downto 0); -- timestamp in seconds, saved time
@@ -30,9 +34,11 @@ entity gba_gpioRTCSolarGyro is
       RTC_saveLoaded       : in     std_logic;                     -- must be 0 when loading new game, should go and stay 1 when RTC was loaded and values are valid
       RTC_timestampOut     : out    std_logic_vector(31 downto 0); -- timestamp to be saved
       RTC_savedtimeOut     : out    std_logic_vector(41 downto 0); -- time structure to be saved
-      RTC_inuse            : out    std_logic := '0';              -- will indicate that RTC is in use and should be saved on next saving
-
-      rumble               : out    std_logic := '0'
+      RTC_inuse            : out    std_logic := '0';              -- accepted an RTC command for this title
+   
+      rumble               : out    std_logic := '0';
+      AnalogX              : in     signed(7 downto 0);
+      solar_in             : in     std_logic_vector(2 downto 0)
    );
 end entity;
 
@@ -60,6 +66,13 @@ architecture arch of gba_gpioRTCSolarGyro is
    
    signal bitcheck : integer range 0 to 55;
    
+   signal solarsensor : unsigned(7 downto 0);
+   signal gyrosensor  : unsigned(15 downto 0);
+   
+   constant GYRO_MIN    : integer := 16#0BC1#;
+   constant GYRO_MIDDLE : integer := 16#0D80#;
+   constant GYRO_MAX    : integer := 16#0EFF#;
+   
    -- RTC
    signal RTC_timestampNew_1 : std_logic := '0';
    
@@ -72,10 +85,13 @@ architecture arch of gba_gpioRTCSolarGyro is
    signal saveCTL_next     : std_logic := '0';
    signal CTLval           : std_logic_vector(7 downto 0) := x"40";
    
-   signal RTC_timestamp    : std_logic_vector(31 downto 0);
+   signal RTC_timestamp    : std_logic_vector(31 downto 0) := (others => '0');
    signal diffSeconds      : unsigned(31 downto 0) := (others => '0');
    
-   signal secondcount      : integer range 0 to 100000000 := 0; -- 1 second at 100 Mhz
+   constant RTC_HZ         : positive := 16777216;
+   -- Keep the carry bit until the BCD counters can accept a second.
+   signal secondcount      : integer range 0 to 2 * RTC_HZ - 1 := 0;
+   signal second_due       : boolean;
                            
    signal tm_year          : unsigned(7 downto 0) := x"09";
    signal tm_mon           : unsigned(4 downto 0) := '1' & x"2";
@@ -100,10 +116,25 @@ architecture arch of gba_gpioRTCSolarGyro is
    signal SAVESTATE_GPIOBITS      : std_logic_vector(21 downto 16);
    signal SAVESTATE_GPIOBITS_BACK : std_logic_vector(21 downto 16);
    
+   type t_ss_wired_or is array(0 to 1) of std_logic_vector(31 downto 0);
+   signal save_wired_or        : t_ss_wired_or;   
+   signal save_wired_done      : unsigned(0 to 1);
+   
 begin 
 
-   iSAVESTATE_GPIO     : entity work.eProcReg_gba generic map (REG_SAVESTATE_GPIO)     port map (clk100, savestate_bus, SAVESTATE_GPIO_BACK,     SAVESTATE_GPIO);
-   iSAVESTATE_GPIOBITS : entity work.eProcReg_gba generic map (REG_SAVESTATE_GPIOBITS) port map (clk100, savestate_bus, SAVESTATE_GPIOBITS_BACK, SAVESTATE_GPIOBITS);
+   iSAVESTATE_GPIO     : entity work.eProcReg_gba generic map (REG_SAVESTATE_GPIO)     port map (clk1x, savestate_bus, save_wired_or(0), save_wired_done(0), SAVESTATE_GPIO_BACK,     SAVESTATE_GPIO);
+   iSAVESTATE_GPIOBITS : entity work.eProcReg_gba generic map (REG_SAVESTATE_GPIOBITS) port map (clk1x, savestate_bus, save_wired_or(1), save_wired_done(1), SAVESTATE_GPIOBITS_BACK, SAVESTATE_GPIOBITS);
+
+   process (save_wired_or)
+      variable wired_or : std_logic_vector(31 downto 0);
+   begin
+      wired_or := save_wired_or(0);
+      for i in 1 to (save_wired_or'length - 1) loop
+         wired_or := wired_or or save_wired_or(i);
+      end loop;
+      ss_wired_out <= wired_or;
+   end process;
+   ss_wired_done <= '0' when (save_wired_done = 0) else '1';
 
    SAVESTATE_GPIO_BACK( 7 downto  0) <= std_logic_vector(clockslow);
    SAVESTATE_GPIO_BACK(15 downto  8) <= command;
@@ -114,13 +145,14 @@ begin
    SAVESTATE_GPIO_BACK(29 downto 28) <= std_logic_vector(to_unsigned(GPIOState'POS(state), 2));
    
    SAVESTATE_GPIOBITS_BACK <= std_logic_vector(bits);
-
    GPIO_readable <= enable;
 
-   process (clk100)
+   process (clk1x)
       variable new_command : std_logic_vector(7 downto 0);
+      variable valid_command : boolean;
    begin
-      if rising_edge(clk100) then
+      if rising_edge(clk1x) then
+         valid_command := false;
       
          -- overwritten later
          GPIO_done    <= '0';
@@ -129,6 +161,29 @@ begin
          
          if (saveCTL_next = '1') then
             CTLval <= data(0);
+         end if;
+         
+         -- precalc for timing purpose
+         case (solar_in) is
+            when "000" => solarsensor <= x"FA";
+            when "001" => solarsensor <= x"F0";
+            when "010" => solarsensor <= x"E9";
+            when "011" => solarsensor <= x"D5";
+            when "100" => solarsensor <= x"B4";
+            when "101" => solarsensor <= x"A7";
+            when "110" => solarsensor <= x"75";
+            when "111" => solarsensor <= x"44";
+            when others => null;
+         end case;
+         
+         if (AnalogX < -110) then -- maximum = shock speed
+            gyrosensor <= to_unsigned(GYRO_MIN, 16);
+         elsif (AnalogX > 110) then
+            gyrosensor <= to_unsigned(GYRO_MAX, 16);
+         elsif (AnalogX > 5 or AnalogX < -5) then -- dead zone check
+            gyrosensor <= to_unsigned(GYRO_MIDDLE + (to_integer(AnalogX) / 2), 16);
+         else -- idle;
+            gyrosensor <= to_unsigned(GYRO_MIDDLE, 16);
          end if;
          
          if (dataLen > 0) then
@@ -148,18 +203,13 @@ begin
             state     <= GPIOState'VAL(to_integer(unsigned(SAVESTATE_GPIO(29 downto 28))));
             
             bits      <= unsigned(SAVESTATE_GPIOBITS(21 downto 16));
-
-            rumble    <= '0';
-
-            saveRTC   <= '0';
             
-            RTC_inuse <= RTC_saveLoaded;
+            rumble    <= '0';
+            
+            saveRTC   <= '0';
+            saveCTL   <= '0';
             
          elsif (gba_on = '1') then
-         
-            if (RTC_saveLoaded = '1') then
-               RTC_inuse <= '1';
-            end if;
       
             if (GPIO_readEna = '1') then
             
@@ -181,6 +231,18 @@ begin
                            GPIO_Din <= retval;
                         end if;
                         
+                        -- gyro
+                        if (selected = x"B") then
+                           GPIO_Din(2) <= gyrosensor(to_integer(clockslow(3 downto 0)));
+                        end if;
+                        
+                        -- solar
+                        if (selected = x"7") then
+                           if (clockslow >= solarsensor) then
+                              GPIO_Din(3) <= '1';
+                           end if;
+                        end if;
+                        
                      end if;
                
                   when others => null;
@@ -195,29 +257,58 @@ begin
                      enable <= GPIO_Dout(0);
                      
                   when "01" => -- 0x80000c6
-                     selected <= GPIO_Dout;
+                     selected <= GPIO_Dout; 
                      if (GPIO_Dout(3) = '0') then
-                        rumble <= '0';
+                        rumble   <= '0';
                      end if;
-
+               
                   when "00" => -- 0x80000c4
-
-                     -- rumble
+               
+                     -- GPIO3 drives the motor independently of RTC detection
+                     -- and readback. Rumble patches can retain the base game ID.
                      if (selected(3) = '1') then
-                        rumble <= GPIO_Dout(3);
+                        rumble   <= GPIO_Dout(3);
                      end if;
-
-                     -- RTC
-                     --if (selected(2) = '1') then -- don't check for clock as Sennen Kazoku doesn't handle it "correct"
                      
-                        if (state = IDLE and retval = x"1" and GPIO_Dout = x"5") then
+                     -- solar
+                     if (selected = x"7") then
+                        if (GPIO_Dout(1) = '1') then
+                           clockslow <= (others => '0');
+                        elsif (GPIO_Dout(0) = '1') then
+                           clockslow <= clockslow + 1;  -- 8 bit wraparound
+                        end if;
+                     end if;
+                     
+                     -- gyro
+                     if (selected = x"B") then
+                        if (GPIO_Dout(1) = '1') then
+                           -- clock goes high in preperation for reading a bit
+                           clockslow <= clockslow - 1;
+                        end if;
+      
+                        if (GPIO_Dout(0) = '1') then
+                           -- start ADC conversion
+                           clockslow <= to_unsigned(15, 8);
+                        end if;
+      
+                        retval <= GPIO_Dout and selected;
+                     end if;
+                     
+                        -- Some software sets direction after raising chip select.
+                        -- GPIO3 may be driving the motor during the transfer.
+                        if (state = IDLE and retval(2 downto 0) = "001" and GPIO_Dout(2 downto 0) = "101") then
                         
                            state   <= COMMANDSTATE;
                            bits    <= (others => '0');
                            command <= (others => '0');
                            
-                           RTC_inuse <= '1';
-                              
+                        elsif (state /= IDLE and GPIO_Dout(2) = '0') then
+                           -- Discard a partial command or payload on CS release.
+                           state   <= IDLE;
+                           retval  <= GPIO_Dout;
+                           saveRTC <= '0';
+                           saveCTL <= '0';
+
                         elsif (retval(0) = '0' and GPIO_Dout(0) = '1') then -- bit transfer
 
                            retval <= GPIO_Dout;
@@ -235,6 +326,11 @@ begin
       
                                     bits <= (others => '0');
       
+                                    -- At the last command bit the game drives
+                                    -- SCK, SIO and CS. Gyro uses CS as an input.
+                                    -- Keep the existing decoder for known games
+                                    -- with nonstandard direction (Sennen Kazoku).
+                                    valid_command := selected(2 downto 0) = "111";
                                     case (new_command) is
 
                                        when x"60" => -- reset
@@ -273,7 +369,9 @@ begin
                                           data(2) <= '0' & buf_tm_sec;
                                           state   <= DATASTATE;
 
-                                       when others => state <= IDLE;
+                                       when others =>
+                                          state <= IDLE;
+                                          valid_command := false;
                                           
                                     end case;
                                     
@@ -320,15 +418,23 @@ begin
                            retval <= GPIO_Dout;
                               
                         end if;
-                     --end if;
                   
                   when others => null;
                end case;
                
             end if;
             
-         end if; 
-         
+         end if;
+
+         -- Every game receives a host clock. Only a decoded transaction
+         -- establishes RTC use, and that evidence survives a soft reset.
+         if RTC_title_reset = '1' then
+            RTC_inuse <= '0';
+            CTLval <= x"40";
+         elsif valid_command then
+            RTC_inuse <= '1';
+         end if;
+
       end if;
    end process;
    
@@ -340,10 +446,17 @@ begin
    RTC_savedtimeOut(19 downto 14) <= buf_tm_hour;
    RTC_savedtimeOut(13 downto 7)  <= buf_tm_min; 
    RTC_savedtimeOut(6 downto 0)   <= buf_tm_sec; 
+
+   -- The elapsed input adds at most 255 ticks. Check the upper bits in
+   -- parallel so the service clock only drives an 8-bit carry into the
+   -- calendar logic. A carry deferred by BCD correction is already due.
+   second_due <= secondcount >= RTC_HZ or
+                 (secondcount >= RTC_HZ - 256 and
+                  (secondcount mod 256) + to_integer(ff_elapsed) >= 256);
    
-   process (clk100)
+   process (clk1x)
    begin
-      if rising_edge(clk100) then
+      if rising_edge(clk1x) then
       
          if (rtc_change = '0') then
             buf_tm_year <= std_logic_vector(tm_year);
@@ -357,11 +470,10 @@ begin
       
          rtc_change <= '0';
          
-         secondcount <= secondcount + 1;
-         
          RTC_saveLoaded_1 <= RTC_saveLoaded;
          if (RTC_saveLoaded_1 = '0' and  RTC_saveLoaded = '1') then
-         
+            secondcount <= 0;
+            diffSeconds <= (others => '0');
             if (unsigned(RTC_timestamp) > unsigned(RTC_timestampSaved)) then
                diffSeconds <= unsigned(RTC_timestamp) - unsigned(RTC_timestampSaved);
             end if;
@@ -376,7 +488,9 @@ begin
          
            
          elsif (saveRTC_next = '1') then
-            
+            -- Setting a new date supersedes any catch-up still in progress.
+            secondcount <= 0;
+            diffSeconds <= (others => '0');
             tm_year <= unsigned(data(0));
             tm_mon  <= unsigned(data(1)(4 downto 0));
             tm_mday <= unsigned(data(2)(5 downto 0));
@@ -397,7 +511,16 @@ begin
 
             case (tm_mon) is -- 0x31 = 49, 0x30 = 48, 0x28 = 40
                when "00001" => if (tm_mday > 49) then tm_mday <= "000001"; tm_mon(3 downto 0) <= tm_mon(3 downto 0) + 1; rtc_change <= '1'; end if;
-               when "00010" => if (tm_mday > 40) then tm_mday <= "000001"; tm_mon(3 downto 0) <= tm_mon(3 downto 0) + 1; rtc_change <= '1'; end if;
+               when "00010" =>
+                  -- BCD years 00..99 represent 2000..2099. A multiple
+                  -- of four is even, with units bit 1 equal to tens bit 0.
+                  -- Let the decimal carry below convert 2A to 30 first.
+                  if tm_mday >= x"30" or
+                     (tm_mday = x"29" and (tm_year(0) = '1' or tm_year(1) /= tm_year(4))) then
+                     tm_mday <= "000001";
+                     tm_mon  <= "00011";
+                     rtc_change <= '1';
+                  end if;
                when "00011" => if (tm_mday > 49) then tm_mday <= "000001"; tm_mon(3 downto 0) <= tm_mon(3 downto 0) + 1; rtc_change <= '1'; end if;
                when "00100" => if (tm_mday > 48) then tm_mday <= "000001"; tm_mon(3 downto 0) <= tm_mon(3 downto 0) + 1; rtc_change <= '1'; end if;
                when "00101" => if (tm_mday > 49) then tm_mday <= "000001"; tm_mon(3 downto 0) <= tm_mon(3 downto 0) + 1; rtc_change <= '1'; end if;
@@ -424,19 +547,24 @@ begin
             if (tm_sec(6 downto 4) > 5)  then tm_sec(6 downto 4)  <= (others => '0'); tm_min(3 downto 0)  <= tm_min(3 downto 0) + 1;  rtc_change <= '1'; end if;    
             if (tm_sec(3 downto 0) > 9)  then tm_sec(3 downto 0)  <= (others => '0'); tm_sec(6 downto 4)  <= tm_sec(6 downto 4) + 1;  rtc_change <= '1'; end if;
             
-            if (secondcount >= 99999999) then 
-               secondcount        <= 0; 
+            -- Catch-up can have a decimal carry in progress exactly when
+            -- a wall second elapses. Retain all ticks until that carry settles.
+            if rtc_change = '0' and second_due then
+               secondcount        <= secondcount + to_integer(ff_elapsed) - RTC_HZ;
                RTC_timestamp      <= std_logic_vector(unsigned(RTC_timestamp) + 1);
                tm_sec(3 downto 0) <= tm_sec(3 downto 0) + 1;  
                rtc_change         <= '1'; 
-            elsif (diffSeconds > 0 and rtc_change = '0') then   
-               diffSeconds        <= diffSeconds - 1; 
-               tm_sec(3 downto 0) <= tm_sec(3 downto 0) + 1;  
-               rtc_change         <= '1'; 
+            else
+               secondcount <= secondcount + to_integer(ff_elapsed);
+               if (diffSeconds > 0 and rtc_change = '0') then
+                  diffSeconds        <= diffSeconds - 1;
+                  tm_sec(3 downto 0) <= tm_sec(3 downto 0) + 1;
+                  rtc_change         <= '1';
+               end if;
             end if;
    
          end if;
-         
+
          RTC_timestampNew_1 <= RTC_timestampNew;
          if (RTC_timestampNew /= RTC_timestampNew_1) then
             RTC_timestamp <= RTC_timestampIn;

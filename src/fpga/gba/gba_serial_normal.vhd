@@ -136,10 +136,16 @@ begin
             if fast_clock = '1' then
                -- 16.777216 MHz / 8: four native ticks per half-period.
                half_limit_r <= 3;
+               half_count_r <= 2;
             else
                -- 16.777216 MHz / 64: 32 native ticks per half-period.
                half_limit_r <= 31;
+               half_count_r <= 30;
             end if;
+            -- Launch the first falling edge after two native ticks, rather
+            -- than waiting an entire idle high half-period. Subsequent edges
+            -- and the final SO hold retain the full selected half-period.
+            -- This makes completion bits*period+2 ticks at either rate.
 
             if transfer_32 = '1' then
                tx_shift_r <= tx_data;
@@ -160,10 +166,10 @@ begin
             -- external clock (SIOCNT=5080), then changes bit 0 while Start
             -- remains set (SIOCNT=5081). Real hardware takes ownership of SC
             -- and continues the already-armed word. Preserve all shift state
-            -- and only begin the internal half-period cadence here.
+            -- and only begin the internal clock launch here.
             state            <= NORMAL_MASTER;
             internal_clock_r <= '1';
-            half_count_r     <= 0;
+            half_count_r     <= half_limit_r - 1;
             sc_r             <= '1';
 
          else

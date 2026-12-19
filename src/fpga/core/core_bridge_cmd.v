@@ -8,10 +8,10 @@
 // block rams and a soft CPU, or simply hard logic with some case statements.
 //
 // the implementation spec is documented, and depending on your application you
-// may want to completely replace this module. this is only one of many 
+// may want to completely replace this module. this is only one of many
 // possible ways to accomplish the host/target command system and data table.
 //
-// this module should always be clocked by a direct clock input and never a PLL, 
+// this module should always be clocked by a direct clock input and never a PLL,
 // because it should report PLL lock status
 //
 
@@ -55,6 +55,9 @@ output  reg     [31:0]  rtc_date_bcd,
 output  reg     [31:0]  rtc_time_bcd,
 output  reg             rtc_valid,
 
+output  reg             cart_selected,
+output  reg             cart_powered,
+
 input   wire            savestate_supported,
 input   wire    [31:0]  savestate_addr,
 input   wire    [31:0]  savestate_size,
@@ -80,7 +83,7 @@ input   wire            target_dataslot_getfile,
 input   wire            target_dataslot_openfile,
 
 output  reg             target_dataslot_ack,        // asserted upon command start until completion
-output  reg             target_dataslot_done,       // asserted upon command finish until next command is issued    
+output  reg             target_dataslot_done,       // asserted upon command finish until next command is issued
 output  reg     [2:0]   target_dataslot_err,        // contains result of command execution. zero is OK
 
 input   wire    [15:0]  target_dataslot_id,         // parameters for each of the read/reload/write commands
@@ -102,52 +105,50 @@ output  wire    [31:0]  datatable_q
 // handle endianness
     reg     [31:0]  bridge_wr_data_in;
     reg     [31:0]  bridge_rd_data_out;
-    
+
     wire endian_little_s;
-synch_3 s01(bridge_endian_little, endian_little_s, clk);
+synch_3 s01(.i(bridge_endian_little), .o(endian_little_s), .clk(clk));
 
 always @(*) begin
-    bridge_rd_data <= endian_little_s ? {
-        bridge_rd_data_out[7:0], 
-        bridge_rd_data_out[15:8], 
-        bridge_rd_data_out[23:16], 
+    bridge_rd_data = endian_little_s ? {
+        bridge_rd_data_out[7:0],
+        bridge_rd_data_out[15:8],
+        bridge_rd_data_out[23:16],
         bridge_rd_data_out[31:24]
     } : bridge_rd_data_out;
 
-    bridge_wr_data_in <= endian_little_s ? {
-        bridge_wr_data[7:0], 
-        bridge_wr_data[15:8], 
-        bridge_wr_data[23:16], 
+    bridge_wr_data_in = endian_little_s ? {
+        bridge_wr_data[7:0],
+        bridge_wr_data[15:8],
+        bridge_wr_data[23:16],
         bridge_wr_data[31:24]
     } : bridge_wr_data;
-end                             
+end
 
-    
-// minimalistic approach here - 
+// minimalistic approach here -
 // keep the commonly used registers in logic, but data table in BRAM.
 // implementation could be changed quite a bit for a more advanced use case
 
 // host
 
     reg     [31:0]  host_0;
-    reg     [31:0]  host_4 = 'h20; // host cmd parameter data at 0x20 
-    reg     [31:0]  host_8 = 'h40; // host cmd response data at 0x40 
-    
+    reg     [31:0]  host_4 = 'h20; // host cmd parameter data at 0x20
+    reg     [31:0]  host_8 = 'h40; // host cmd response data at 0x40
+
     reg     [31:0]  host_20; // parameter data
     reg     [31:0]  host_24;
     reg     [31:0]  host_28;
-    reg     [31:0]  host_2C;
-    
+
     reg     [31:0]  host_40; // response data
     reg     [31:0]  host_44;
     reg     [31:0]  host_48;
-    reg     [31:0]  host_4C;    
-    
+    wire    [31:0]  host_4C = 32'd0;
+
     reg             host_cmd_start;
     reg     [15:0]  host_cmd_startval;
     reg     [15:0]  host_cmd;
     reg     [15:0]  host_resultcode;
-    
+
 localparam  [3:0]   ST_IDLE         = 'd0;
 localparam  [3:0]   ST_PARSE        = 'd1;
 localparam  [3:0]   ST_WORK         = 'd2;
@@ -155,38 +156,39 @@ localparam  [3:0]   ST_DONE_OK      = 'd13;
 localparam  [3:0]   ST_DONE_CODE    = 'd14;
 localparam  [3:0]   ST_DONE_ERR     = 'd15;
     reg     [3:0]   hstate;
-    
+
 // target
-    
+
     reg     [31:0]  target_0;
-    reg     [31:0]  target_4 = 'h20; // target cmd parameter data at 0x20 
-    reg     [31:0]  target_8 = 'h40; // target cmd response data at 0x40 
-    
+    reg     [31:0]  target_4 = 'h20; // target cmd parameter data at 0x20
+    reg     [31:0]  target_8 = 'h40; // target cmd response data at 0x40
+
     reg     [31:0]  target_20; // parameter data
     reg     [31:0]  target_24;
     reg     [31:0]  target_28;
     reg     [31:0]  target_2C;
-    
-    reg     [31:0]  target_40; // response data
-    reg     [31:0]  target_44;
-    reg     [31:0]  target_48;
-    reg     [31:0]  target_4C;  
-    
+
+
 localparam  [3:0]   TARG_ST_IDLE        = 'd0;
 localparam  [3:0]   TARG_ST_READYTORUN  = 'd1;
 localparam  [3:0]   TARG_ST_DATASLOTOP  = 'd2;
 localparam  [3:0]   TARG_ST_WAITRESULT_RTR  = 'd14;
 localparam  [3:0]   TARG_ST_WAITRESULT_DSO  = 'd15;
     reg     [3:0]   tstate;
-    
+
     reg             status_setup_done_1, status_setup_done_queue;
     reg             target_dataslot_read_1, target_dataslot_read_queue;
     reg             target_dataslot_write_1, target_dataslot_write_queue;
     reg             target_dataslot_getfile_1, target_dataslot_getfile_queue;
     reg             target_dataslot_openfile_1, target_dataslot_openfile_queue;
-    
-    
+
 initial begin
+    status_setup_done_1 <= 0;
+    hstate <= ST_IDLE;
+    tstate <= TARG_ST_IDLE;
+    host_cmd_start <= 0;
+    cart_selected <= 0;
+    cart_powered <= 0;
     reset_n <= 0;
     dataslot_requestread <= 0;
     dataslot_requestwrite <= 0;
@@ -196,7 +198,7 @@ initial begin
     savestate_start <= 0;
     savestate_load <= 0;
     osnotify_inmenu <= 0;
-    
+
     status_setup_done_queue <= 0;
     target_dataslot_read_queue <= 0;
     target_dataslot_write_queue <= 0;
@@ -206,7 +208,7 @@ initial begin
     target_dataslot_done <= 0;
     target_dataslot_err <= 0;
 end
-    
+
 always @(posedge clk) begin
 
     // detect a rising edge on the input signal
@@ -216,7 +218,7 @@ always @(posedge clk) begin
     target_dataslot_write_1 <= target_dataslot_write;
     target_dataslot_getfile_1 <= target_dataslot_getfile;
     target_dataslot_openfile_1 <= target_dataslot_openfile;
-    
+
     if(status_setup_done & ~status_setup_done_1) begin
         status_setup_done_queue <= 1;
     end
@@ -232,19 +234,19 @@ always @(posedge clk) begin
     if(target_dataslot_openfile & ~target_dataslot_openfile_1) begin
         target_dataslot_openfile_queue <= 1;
     end
-    
-    
+
     b_datatable_wren <= 0;
-    b_datatable_addr <= bridge_addr >> 2;
+    b_datatable_addr <= bridge_addr[11:2];
+    b_datatable_data <= bridge_wr_data_in;
     rtc_valid <= 0;
-        
+
     if(bridge_wr) begin
-        casex(bridge_addr)
-        32'hF8xx00xx: begin
+        casez(bridge_addr[31:8])
+        24'hF8??00: begin
             case(bridge_addr[7:0])
             8'h0: begin
                 host_0 <= bridge_wr_data_in; // command/status
-                // check for command 
+                // check for command
                 if(bridge_wr_data_in[31:16] == 16'h434D) begin
                     // host wants us to do a command
                     host_cmd_startval <= bridge_wr_data_in[15:0];
@@ -254,28 +256,23 @@ always @(posedge clk) begin
             8'h20: host_20 <= bridge_wr_data_in; // parameter data regs
             8'h24: host_24 <= bridge_wr_data_in;
             8'h28: host_28 <= bridge_wr_data_in;
-            8'h2C: host_2C <= bridge_wr_data_in;
             endcase
         end
-        32'hF8xx10xx: begin
+        24'hF8??10: begin
             case(bridge_addr[7:0])
             8'h0: target_0 <= bridge_wr_data_in; // command/status
             8'h4: target_4 <= bridge_wr_data_in; // parameter data pointer
             8'h8: target_8 <= bridge_wr_data_in; // response data pointer
-            8'h40: target_40 <= bridge_wr_data_in; // response data regs
-            8'h44: target_44 <= bridge_wr_data_in;
-            8'h48: target_48 <= bridge_wr_data_in;
-            8'h4C: target_4C <= bridge_wr_data_in;
             endcase
         end
-        32'hF8xx2xxx: begin
+        24'hF8??2?: begin
             b_datatable_wren <= 1;
         end
         endcase
-    end 
+    end
     if(bridge_rd) begin
-        casex(bridge_addr)
-        32'hF8xx00xx: begin
+        casez(bridge_addr[31:8])
+        24'hF8??00: begin
             case(bridge_addr[7:0])
             8'h0: bridge_rd_data_out <= host_0; // command/status
             8'h4: bridge_rd_data_out <= host_4; // parameter data pointer
@@ -286,7 +283,7 @@ always @(posedge clk) begin
             8'h4C: bridge_rd_data_out <= host_4C;
             endcase
         end
-        32'hF8xx10xx: begin
+        24'hF8??10: begin
             case(bridge_addr[7:0])
             8'h0: bridge_rd_data_out <= target_0;
             8'h4: bridge_rd_data_out <= target_4;
@@ -297,27 +294,23 @@ always @(posedge clk) begin
             8'h2C: bridge_rd_data_out <= target_2C;
             endcase
         end
-        32'hF8xx2xxx: begin
+        24'hF8??2?: begin
             bridge_rd_data_out <= b_datatable_q;
-        
+
         end
         endcase
     end
 
-
-    
-    
-    
     // host > target command executer
     case(hstate)
     ST_IDLE: begin
-    
+
         dataslot_requestread <= 0;
         dataslot_requestwrite <= 0;
         dataslot_update <= 0;
         savestate_start <= 0;
         savestate_load <= 0;
-        
+
         // there is no queueing. pocket will always make sure any outstanding host
         // commands are finished before starting another
         if(host_cmd_start) begin
@@ -326,23 +319,23 @@ always @(posedge clk) begin
             host_cmd <= host_cmd_startval;
             hstate <= ST_PARSE;
         end
-    
+
     end
     ST_PARSE: begin
         // overwrite command semaphore with busy flag
         host_0 <= {16'h4255, host_cmd};
-        
+
         case(host_cmd)
         16'h0000: begin
             // Request Status
             host_resultcode <= 1; // default: booting
             if(status_boot_done) begin
                 host_resultcode <= 2; // setup
-                if(status_setup_done) begin
-                    host_resultcode <= 3; // idle
-                end else if(status_running) begin
+                if(status_running) begin
                     host_resultcode <= 4; // running
-                end 
+                end else if(status_setup_done) begin
+                    host_resultcode <= 3; // idle
+                end
             end
             hstate <= ST_DONE_CODE;
         end
@@ -402,16 +395,19 @@ always @(posedge clk) begin
         end
         16'h00A0: begin
             // Savestate: Start/Query
-            host_40 <= savestate_supported; 
+            host_40 <= savestate_supported;
             host_44 <= savestate_addr;
             host_48 <= savestate_size;
-            
+
             host_resultcode <= 0;
             if(savestate_start_busy) host_resultcode <= 1;
             if(savestate_start_ok) host_resultcode <= 2;
             if(savestate_start_err) host_resultcode <= 3;
-            
-            if(host_20[0]) begin
+
+            if (!savestate_supported) begin
+                host_resultcode <= host_20[0] ? 16'd3 : 16'd0;
+                hstate <= ST_DONE_CODE;
+            end else if (host_20[0]) begin
                 // Request Start!
                 savestate_start <= 1;
                 // stay in this state until ack'd
@@ -424,16 +420,19 @@ always @(posedge clk) begin
         end
         16'h00A4: begin
             // Savestate: Load/Query
-            host_40 <= savestate_supported; 
+            host_40 <= savestate_supported;
             host_44 <= savestate_addr;
             host_48 <= savestate_maxloadsize;
-            
+
             host_resultcode <= 0;
             if(savestate_load_busy) host_resultcode <= 1;
             if(savestate_load_ok) host_resultcode <= 2;
             if(savestate_load_err) host_resultcode <= 3;
-            
-            if(host_20[0]) begin
+
+            if (!savestate_supported) begin
+                host_resultcode <= host_20[0] ? 16'd3 : 16'd0;
+                hstate <= ST_DONE_CODE;
+            end else if (host_20[0]) begin
                 // Request Load!
                 savestate_load <= 1;
                 // stay in this state until ack'd
@@ -443,6 +442,18 @@ always @(posedge clk) begin
             end else begin
                 hstate <= ST_DONE_CODE;
             end
+        end
+        16'h00B1: begin
+            // APF reports the cartridge choice before Reset Exit. Keep it
+            // latched through shutdown so save export knows the launch mode.
+            if (!reset_n) begin
+                cart_selected <= host_20[24];
+                // Native GB and GBA carts share adapter ID 0, but drive
+                // different banks during reads.
+                cart_powered <= host_20[16] && host_20[7:0] == 8'd0 &&
+                                (!host_20[24] || host_20[15]);
+            end
+            hstate <= ST_DONE_OK;
         end
         16'h00B0: begin
             // OS Notify: Menu State
@@ -470,58 +481,57 @@ always @(posedge clk) begin
         hstate <= ST_IDLE;
     end
     endcase
-    
-    
+
     // target > host command executer
     case(tstate)
     TARG_ST_IDLE: begin
-    
+
         target_dataslot_ack <= 0;
-    
+
         if(status_setup_done_queue) begin
             status_setup_done_queue <= 0;
             tstate <= TARG_ST_READYTORUN;
-            
+
         end else if(target_dataslot_read_queue) begin
             target_dataslot_read_queue <= 0;
             target_0[15:0] <= 16'h0180;
-            
+
             target_20 <= target_dataslot_id;
             target_24 <= target_dataslot_slotoffset;
             target_28 <= target_dataslot_bridgeaddr;
             target_2C <= target_dataslot_length;
-            
+
             tstate <= TARG_ST_DATASLOTOP;
-            
+
         end else if(target_dataslot_write_queue) begin
             target_dataslot_write_queue <= 0;
             target_0[15:0] <= 16'h0184;
-            
+
             target_20 <= target_dataslot_id;
             target_24 <= target_dataslot_slotoffset;
             target_28 <= target_dataslot_bridgeaddr;
             target_2C <= target_dataslot_length;
-            
+
             tstate <= TARG_ST_DATASLOTOP;
-            
+
         end else if(target_dataslot_getfile_queue) begin
             target_dataslot_getfile_queue <= 0;
             target_0[15:0] <= 16'h0190;
-            
+
             target_20 <= target_dataslot_id;
             target_24 <= target_buffer_resp_struct; // pointer to the bram that will hold the response struct
                                                     // which will contain the requested filename before command completion
             tstate <= TARG_ST_DATASLOTOP;
-            
+
         end else if(target_dataslot_openfile_queue) begin
             target_dataslot_openfile_queue <= 0;
             target_0[15:0] <= 16'h0192;
-            
+
             target_20 <= target_dataslot_id;
             target_24 <= target_buffer_param_struct; // pointer to the bram that will hold the parameter struct
                                                     // which must contain the desired filename and flag/size before command execution
             tstate <= TARG_ST_DATASLOTOP;
-        end 
+        end
     end
     TARG_ST_READYTORUN: begin
         target_0 <= 32'h636D_0140;
@@ -529,7 +539,7 @@ always @(posedge clk) begin
     end
     TARG_ST_DATASLOTOP: begin
         target_0[31:16] <= 16'h636D;
-        
+
         target_dataslot_done <= 0;
         target_dataslot_err <= 0;
         tstate <= TARG_ST_WAITRESULT_DSO;
@@ -552,16 +562,16 @@ always @(posedge clk) begin
             // done
             tstate <= TARG_ST_IDLE;
         end
-    
+
     end
     endcase
-    
 
 end
 
     wire    [31:0]  b_datatable_q;
     reg     [9:0]   b_datatable_addr;
     reg             b_datatable_wren;
+    reg     [31:0]  b_datatable_data;
 
 mf_datatable idt (
     .address_a      ( datatable_addr ),
@@ -569,12 +579,11 @@ mf_datatable idt (
     .clock_a        ( clk ),
     .clock_b        ( clk ),
     .data_a         ( datatable_data ),
-    .data_b         ( bridge_wr_data_in ),
+    .data_b         ( b_datatable_data ),
     .wren_a         ( datatable_wren ),
     .wren_b         ( b_datatable_wren ),
     .q_a            ( datatable_q ),
     .q_b            ( b_datatable_q )
 );
-
 
 endmodule
