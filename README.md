@@ -6,12 +6,12 @@ From [MiSTer GBA core](https://github.com/MiSTer-devel/GBA_MiSTer) at the `accur
 
 ## Features
 
-- **Accuracy from MiSTer**
-- **Save States**
+- **Accuracy from MiSTer** - test scores now on par with spiritualized
+- **Save States** - v1 core memories can be read by v2 but v2 memories are not compatible with v1 cores
 - **Fast Forward + Audio (Bound to Y button)**
 - **Button Turbo (Bound to X button)**
-- **Cartridge Play** - load a cartridge from the pocket slot with all core features enabled
-- **Automatic RTC and Rumble**
+- **Cartridge Play** - load a cartridge from the pocket slot with all core features enabled. loading a memory does NOT overwrite cart save. only manual saves update the cart.
+- **Automatic RTC and Rumble** - no more force quirk toggle everything just works
 - **Link Cable** - 2/3/4p Multiplayer, GCN link, GBA wireless, Single Pak download
 - **Filters**
 - **Color correction** — GBA 2.2, GBA 1.6, NDS 1.6, VBA 1.4

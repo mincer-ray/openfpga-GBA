@@ -1,9 +1,0 @@
-Back up your saves and quit any sleeping game before updating. Memories from
-the previous state format cannot be loaded by this core. Use an in-game save.
-
-Merge Cores/, Platforms/ and Assets/ into the root of the Pocket SD card.
-On macOS, take care to preserve the existing contents of those folders.
-Place your ROMs and gba_bios.bin in /Assets/gba/common/.
-
-Play Cartridge is experimental. Saves go directly to the cartridge in this
-mode. Keep the cartridge inserted during play, sleep and wake.
