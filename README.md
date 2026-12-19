@@ -10,7 +10,7 @@ From [MiSTer GBA core](https://github.com/MiSTer-devel/GBA_MiSTer) at the `accur
 - **Save States** - v1 core memories can be read by v2 but v2 memories are not compatible with v1 cores
 - **Fast Forward + Audio (Bound to Y button)**
 - **Button Turbo (Bound to X button)**
-- **Cartridge Play** - load a cartridge from the pocket slot with all core features enabled. loading a memory does NOT overwrite cart save. only manual saves update the cart.
+- **Cartridge Play** - load a cartridge from the pocket slot with all core features enabled. loading a memory does NOT overwrite cart save. only manual saves update the cart. Sleep/Wake for now does not work on physical carts.
 - **Automatic RTC and Rumble** - no more force quirk toggle everything just works
 - **Link Cable** - 2/3/4p Multiplayer, GCN link, GBA wireless, Single Pak download
 - **Filters**
@@ -57,6 +57,7 @@ The core should be available on pocket manager apps, or you can install manually
 
 ## Known Issues
 
+- **Sleep/Wake does not work on physical carts** 
 - **64MB Video carts do not work** you cant watch shrek, shrek 2, or shark tale =(
 
 ## Building from Source
