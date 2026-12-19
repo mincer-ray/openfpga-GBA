@@ -311,22 +311,20 @@ set_global_assignment -name ROUTER_CLOCKING_TOPOLOGY_ANALYSIS ON
 set_global_assignment -name ECO_OPTIMIZE_TIMING ON
 set_global_assignment -name PERIPHERY_TO_CORE_PLACEMENT_AND_ROUTING_OPTIMIZATION ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC ON
-set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA OFF
+set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_ASYNCHRONOUS_SIGNAL_PIPELINING ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_EFFORT EXTRA
 set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
+# Reduce interconnect demand in the dual-speed design.
+set_global_assignment -name FITTER_AGGRESSIVE_ROUTABILITY_OPTIMIZATION ALWAYS
 set_global_assignment -name ROUTER_LCELL_INSERTION_AND_LOGIC_DUPLICATION ON
 set_global_assignment -name FINAL_PLACEMENT_OPTIMIZATION ALWAYS
 set_global_assignment -name ALM_REGISTER_PACKING_EFFORT LOW
 set_global_assignment -name AUTO_DELAY_CHAINS_FOR_HIGH_FANOUT_INPUT_PINS ON
 set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 4.0
 set_global_assignment -name ROUTER_TIMING_OPTIMIZATION_LEVEL MAXIMUM
-
-# Keep the CPU mode selector local to its banked-register restore muxes.  The
-# clean overlay-free fit otherwise leaves one routing-dominated setup path.
-set_instance_assignment -name MAX_FANOUT 4 -to ic|gba|igba_cpu|cpu_mode_fiq
 
 # Timing Closure: scoped optimizations for DMA-to-memorymux critical path
 set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to ic|igba|igba_memorymux|*
@@ -826,22 +824,27 @@ set_global_assignment -name PARTITION_COLOR 16764057 -section_id Top
 
 # end ENTITY(mf_pllbase_0002)
 # ---------------------------
-# APF framework (via QIP)
+# APF loads the core constraints through core/core_constraints.sdc.
 set_global_assignment -name QIP_FILE ../apf/apf.qip
 
 # Core integration
 set_global_assignment -name SYSTEMVERILOG_FILE ../core/core_top.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../core/ff_control.sv
+set_global_assignment -name VERILOG_FILE ../core/clock_mux_vendor.v
 set_global_assignment -name VERILOG_FILE ../core/core_bridge_cmd.v
-set_global_assignment -name SDC_FILE ../core/core_constraints.sdc
 set_global_assignment -name QIP_FILE ../core/mf_pllbase.qip
+set_global_assignment -name VHDL_INPUT_VERSION VHDL_2008
 
-# Phase 3: Memory controllers & data loaders
+# Memory controllers and data loaders
 set_global_assignment -name SYSTEMVERILOG_FILE ../core/sdram_pocket.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../core/sdram_ch1_arbiter.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../core/bios_loader.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../core/ewram_bridge.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../pocket/apf_write_ingress.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../pocket/psram.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../pocket/data_unloader.sv
 
-# Phase 4: Video, Audio & Input
+# Video, audio and input
 set_global_assignment -name SYSTEMVERILOG_FILE ../core/video_adapter.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../pocket/audio_mixer.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../pocket/sound_i2s.sv
@@ -852,22 +855,24 @@ set_global_assignment -name SYSTEMVERILOG_FILE ../pocket/filters/audio_mix.sv
 set_global_assignment -name VERILOG_FILE ../pocket/mf_audio_pll/mf_audio_pll.v
 set_global_assignment -name VERILOG_FILE ../pocket/mf_audio_pll/mf_audio_pll_0002.v
 
-# Phase 5: Cart Saves, Save Type Detection & RTC
+# Cartridge saves, RTC and save states
 set_global_assignment -name SYSTEMVERILOG_FILE ../core/save_type_detector.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../core/save_import.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../core/save_export.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../core/cart_quirks.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../core/gamepak.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../core/rtc_persistence.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../core/rtc_export.sv
-set_global_assignment -name SYSTEMVERILOG_FILE ../core/save_psram_unloader.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../core/save_state_controller.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../core/savestate_cdc.sv
 
 # GBA core VHDL — MEM library (SyncRam primitives)
 set_global_assignment -name VHDL_FILE ../gba/SyncFifo.vhd -library MEM
-set_global_assignment -name VHDL_FILE ../gba/SyncRam.vhd -library MEM
 set_global_assignment -name VHDL_FILE ../gba/SyncRamDual.vhd -library MEM
-set_global_assignment -name VHDL_FILE ../gba/SyncRamDualNotPow2.vhd -library MEM
 set_global_assignment -name VHDL_FILE ../gba/SyncRamDualByteEnable.vhd -library MEM
 
 # GBA core VHDL — work library (all other RTL)
+set_global_assignment -name VHDL_FILE ../gba/export.vhd
 set_global_assignment -name VHDL_FILE ../gba/proc_bus_gba.vhd
 set_global_assignment -name VHDL_FILE ../gba/reg_savestates.vhd
 set_global_assignment -name VHDL_FILE ../gba/reggba_display.vhd
@@ -876,6 +881,11 @@ set_global_assignment -name VHDL_FILE ../gba/reggba_keypad.vhd
 set_global_assignment -name VHDL_FILE ../gba/reggba_sound.vhd
 set_global_assignment -name VHDL_FILE ../gba/reggba_system.vhd
 set_global_assignment -name VHDL_FILE ../gba/reggba_timer.vhd
+set_global_assignment -name VHDL_FILE ../gba/gba_cart_flash.vhd
+set_global_assignment -name VHDL_FILE ../gba/gba_pocket_split.vhd
+set_global_assignment -name VHDL_FILE ../gba/memorymux_extern.vhd
+set_global_assignment -name VHDL_FILE ../gba/gba_statemanager.vhd
+set_global_assignment -name VHDL_FILE ../gba/gba_cheats.vhd
 set_global_assignment -name VHDL_FILE ../gba/gba_top.vhd
 set_global_assignment -name VHDL_FILE ../gba/gba_memorymux.vhd
 set_global_assignment -name VHDL_FILE ../gba/gba_bios.vhd
@@ -893,12 +903,10 @@ set_global_assignment -name VHDL_FILE ../gba/gba_gpu_drawer.vhd
 set_global_assignment -name VHDL_FILE ../gba/gba_gpu_timing.vhd
 
 set_global_assignment -name VHDL_FILE ../gba/gba_joypad.vhd
-set_global_assignment -name VHDL_FILE ../gba/gba_reservedregs.vhd
 set_global_assignment -name VHDL_FILE ../gba/reggba_serial.vhd
 set_global_assignment -name VHDL_FILE ../gba/gba_serial_normal.vhd
 set_global_assignment -name VHDL_FILE ../gba/gba_serial_joybus.vhd
 set_global_assignment -name VHDL_FILE ../gba/gba_serial.vhd
-set_global_assignment -name VHDL_FILE ../gba/gba_gpiodummy.vhd
 set_global_assignment -name VHDL_FILE ../gba/gba_sound.vhd
 set_global_assignment -name VHDL_FILE ../gba/gba_sound_ch1.vhd
 set_global_assignment -name VHDL_FILE ../gba/gba_sound_ch3.vhd
@@ -908,7 +916,6 @@ set_global_assignment -name VHDL_FILE ../gba/gba_timer.vhd
 set_global_assignment -name VHDL_FILE ../gba/gba_timer_module.vhd
 set_global_assignment -name VHDL_FILE ../gba/gba_savestates.vhd
 set_global_assignment -name VHDL_FILE ../gba/gba_gpioRTCSolarGyro.vhd
-set_global_assignment -name VHDL_FILE ../gba/cache.vhd
 
 set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to bridge_1wire
 set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to bridge_spiclk
@@ -919,4 +926,4 @@ set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to port_tran_sck
 set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to port_tran_sd
 set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 4
-set_global_assignment -name SEED 6
+set_global_assignment -name SEED 18

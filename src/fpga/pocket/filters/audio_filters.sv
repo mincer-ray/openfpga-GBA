@@ -46,17 +46,24 @@ module audio_filters
          output wire [15:0] audio_r
      );
 
-    reg sample_rate = 0; //0 - 48KHz, 1 - 96KHz
+    localparam sample_rate = 1'b0; // 48 kHz
 
     localparam integer SAMPLE_DIV_48 = CLK_RATE / 48000; // 256 @ 12.288MHz
     localparam integer SAMPLE_DIV_96 = CLK_RATE / 96000; // 128 @ 12.288MHz
 
     reg [8:0] sample_div = 0;
-    wire [8:0] sample_reload = sample_rate ? (SAMPLE_DIV_96 - 1) : (SAMPLE_DIV_48 - 1);
+    localparam [8:0] sample_reload = 9'(sample_rate ? SAMPLE_DIV_96 - 1 : SAMPLE_DIV_48 - 1);
+
+    // The guest can reset between audio edges. Only release the sample
+    // divider and startup mute together on a local clock edge.
+    reg [2:0] reset_pipe = 3'b111;
+    always @(posedge clk or posedge reset)
+        if (reset) reset_pipe <= 3'b111;
+        else reset_pipe <= {reset_pipe[1:0], 1'b0};
 
     reg sample_ce;
-    always @(posedge clk, posedge reset) begin
-        if (reset) begin
+    always @(posedge clk) begin
+        if (reset_pipe[2]) begin
             sample_div <= 0;
             sample_ce  <= 1'b0;
         end else if (sample_div == 0) begin
@@ -69,7 +76,7 @@ module audio_filters
     end
 
     // CDC: 2-register stability check for clock domain crossing
-    reg [15:0] cl,cr;
+    reg [15:0] cl = 0, cr = 0;
     always @(posedge clk) begin
         reg [15:0] cl1, cl2;
         reg [15:0] cr1, cr2;
@@ -91,10 +98,10 @@ module audio_filters
 
     // Startup mute to avoid pops
     reg a_en = 0;
-    always @(posedge clk, posedge reset) begin
+    always @(posedge clk) begin
         reg [14:0] dly;
 
-        if(reset) begin
+        if (reset_pipe[2]) begin
             dly   <= 0;
             a_en  <= 0;
         end
@@ -129,7 +136,7 @@ module audio_filters
                    .dout        ( adr         )
                );
 
-    wire [15:0] audio_l_pre;
+    wire [15:0] audio_l_pre, audio_r_pre;
     wire [15:0] audio_l_mix;
     audio_mix audmix_l
               (
@@ -145,7 +152,6 @@ module audio_filters
                   .out         ( audio_l_mix )
               );
 
-    wire [15:0] audio_r_pre;
     wire [15:0] audio_r_mix;
     audio_mix audmix_r
               (
@@ -161,7 +167,8 @@ module audio_filters
                   .out         ( audio_r_mix )
               );
 
-    assign audio_l = audio_l_mix;
-    assign audio_r = audio_r_mix;
+    // A stopped sample clock enable holds the previous mixer output.
+    assign audio_l = a_en ? audio_l_mix : 16'd0;
+    assign audio_r = a_en ? audio_r_mix : 16'd0;
 
 endmodule

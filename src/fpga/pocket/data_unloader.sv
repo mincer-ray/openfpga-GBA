@@ -25,7 +25,7 @@
 // A data unloader for consuming APF bridge reads, reading from some underlying memory, and supplying that data to APF
 //
 // This consumes four / OUTPUT_WORD_SIZE words (4 separate bytes, or 2 16-bit words) and sends APF 32 bit words.
-// You can configure the cycle delay by setting READ_MEM_CLOCK_DELAY
+// READ_MEM_CLOCK_DELAY sets the minimum wait; read_ready completes each word.
 module data_unloader #(
     // Upper 4 bits of address
     parameter ADDRESS_MASK_UPPER_4 = 0,
@@ -48,7 +48,8 @@ module data_unloader #(
     // These outputs are synced to the memory clock
     output reg read_en = 0,
     output reg [ADDRESS_SIZE-1:0] read_addr = 0,
-    input wire [8 * INPUT_WORD_SIZE - 1:0] read_data
+    input wire [8 * INPUT_WORD_SIZE - 1:0] read_data,
+    input wire read_ready
 );
 
   localparam WORD_SIZE = 8 * INPUT_WORD_SIZE;
@@ -171,12 +172,11 @@ module data_unloader #(
 
   localparam READ_DATA_DELAY = 1;
   localparam READ_DATA_WRITE = 2;
+  localparam READ_DATA_WAIT = 3;
 
   // Receive data from memory and write to APF bridge
   always @(posedge clk_74a) begin
-    if (data_send_state != 0) begin
-      data_send_state <= data_send_state + 1;
-    end else if (~data_empty) begin
+    if (data_send_state == 0 && ~data_empty) begin
       // Start data read
       data_send_state <= READ_DATA_DELAY;
       data_read_req   <= 1;
@@ -187,6 +187,7 @@ module data_unloader #(
     case (data_send_state)
       READ_DATA_DELAY: begin
         data_read_req <= 0;
+        data_send_state <= READ_DATA_WRITE;
 
         // Shift current APF data
         apf_bridge_write_data <= apf_bridge_write_data >> WORD_SIZE;
@@ -202,10 +203,17 @@ module data_unloader #(
         end else begin
           apf_bridge_write_data <= apf_final_data;
 
-          data_read_req <= 1;
-          data_send_state <= READ_DATA_DELAY;
+          // Memory produces each word separately. Wait for the next response
+          // before popping it; slow memory may leave the FIFO empty here.
+          data_send_state <= READ_DATA_WAIT;
 
           apf_data_count <= apf_data_count + 1;
+        end
+      end
+      READ_DATA_WAIT: begin
+        if (~data_empty) begin
+          data_read_req <= 1;
+          data_send_state <= READ_DATA_DELAY;
         end
       end
     endcase
@@ -240,11 +248,14 @@ module data_unloader #(
         read_addr <= fifo_address_out[ADDRESS_SIZE-1:0];
       end
       READ_MEM_COMPLETE: begin
-        // We have data to send to APF
-        read_en <= 0;
-
-        data_write_req <= 1;
-        fifo_data_in <= read_data;
+        if (read_ready) begin
+          // Sample only a completed response, then release its request.
+          read_en <= 0;
+          data_write_req <= 1;
+          fifo_data_in <= read_data;
+        end else begin
+          data_read_state <= READ_MEM_COMPLETE;
+        end
       end
       READ_ADDRESS_END: begin
         data_write_req  <= 0;

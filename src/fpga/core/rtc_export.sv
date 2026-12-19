@@ -1,6 +1,6 @@
 // Coherent RTC sidecar exporter. The VHDL RTC publishes its timestamp and
 // calendar through separate pipelines, so only promote a live pair after it
-// has remained unchanged for sixteen subsequent clk_sys samples.
+// has remained unchanged for sixteen subsequent 1x cycles (96 clk_sys samples).
 
 `timescale 1ns/1ps
 `default_nettype none
@@ -22,7 +22,7 @@ module rtc_export (
     reg initialized;
     reg [31:0] observed_timestamp;
     reg [41:0] observed_savedtime;
-    reg [4:0] stable_samples;
+    reg [6:0] stable_samples;
     reg [31:0] qualified_timestamp;
     reg [41:0] qualified_savedtime;
     reg [31:0] snapshot_timestamp;
@@ -37,7 +37,7 @@ module rtc_export (
             initialized <= 1'b0;
             observed_timestamp <= 32'd0;
             observed_savedtime <= 42'd0;
-            stable_samples <= 5'd0;
+            stable_samples <= 7'd0;
             qualified_timestamp <= 32'd0;
             qualified_savedtime <= 42'd0;
             snapshot_timestamp <= 32'd0;
@@ -49,15 +49,15 @@ module rtc_export (
                 observed_savedtime <= loaded_savedtime;
                 qualified_timestamp <= loaded_timestamp;
                 qualified_savedtime <= loaded_savedtime;
-                stable_samples <= 5'd0;
+                stable_samples <= 7'd0;
             end else if (initialized && rtc_save_loaded) begin
                 if (!live_matches_observed) begin
                     observed_timestamp <= live_timestamp;
                     observed_savedtime <= live_savedtime;
-                    stable_samples <= 5'd0;
-                end else if (stable_samples < 5'd16) begin
-                    stable_samples <= stable_samples + 5'd1;
-                    if (stable_samples == 5'd15) begin
+                    stable_samples <= 7'd0;
+                end else if (stable_samples < 7'd96) begin
+                    stable_samples <= stable_samples + 7'd1;
+                    if (stable_samples == 7'd95) begin
                         qualified_timestamp <= observed_timestamp;
                         qualified_savedtime <= observed_savedtime;
                     end

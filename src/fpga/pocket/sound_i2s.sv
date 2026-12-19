@@ -36,99 +36,36 @@ module sound_i2s #(
     output reg audio_lrck,
     output reg audio_dac
 );
-  //
-  // audio i2s generator
-  //
+  // Keep the frame coherent across the two channel slots. APF uses
+  // LRCK high for right. I2S shifts the MSB one clock after an LRCK edge.
+  localparam PAD = 16 - CHANNEL_WIDTH;
+  localparam [15:0] SIGN_MASK = SIGNED_INPUT ? 16'h0000 : 16'h8000;
+  wire [15:0] left  = {audio_l, {PAD{1'b0}}} ^ SIGN_MASK;
+  wire [15:0] right = {audio_r, {PAD{1'b0}}} ^ SIGN_MASK;
+  reg [31:0] audgen_sampshift = 0;
+  reg [4:0] audio_lrck_cnt = 0;
 
-  reg audgen_nextsamp;
+  initial begin
+    audio_lrck = 0;
+    audio_dac = 0;
+  end
 
-  // shift out audio data as I2S
-  // 32 total bits per channel, but only 16 active bits at the start and then 16 dummy bits
-  //
-  // synchronize audio samples coming from the core
-
-  localparam CHANNEL_LEFT_HIGH = 16;
-  localparam CHANNEL_RIGHT_HIGH = 16 + CHANNEL_LEFT_HIGH;
-
-  // Width of channel with signed component
-  localparam SIGNED_CHANNEL_WIDTH = SIGNED_INPUT ? CHANNEL_WIDTH : CHANNEL_WIDTH + 1;
-
-  // Can center unsigned in signed interval by flipping high bit
-  wire [CHANNEL_WIDTH - 1:0] sign_converted_audio_l = {
-    audio_l[CHANNEL_WIDTH-1:CHANNEL_WIDTH-1], audio_l[CHANNEL_WIDTH-2:0]
-  };
-
-  wire [CHANNEL_WIDTH - 1:0] sign_converted_audio_r = {
-    audio_r[CHANNEL_WIDTH-1:CHANNEL_WIDTH-1], audio_r[CHANNEL_WIDTH-2:0]
-  };
-
-  wire [31:0] audgen_sampdata;
-
-  assign audgen_sampdata[CHANNEL_LEFT_HIGH-1:CHANNEL_LEFT_HIGH-CHANNEL_WIDTH]   = SIGNED_INPUT ? audio_l : sign_converted_audio_l;
-  assign audgen_sampdata[CHANNEL_RIGHT_HIGH-1:CHANNEL_RIGHT_HIGH-CHANNEL_WIDTH] = SIGNED_INPUT ? audio_r : sign_converted_audio_r;
-
-  generate
-    if (15 - SIGNED_CHANNEL_WIDTH > 0) begin
-      assign audgen_sampdata[31-SIGNED_CHANNEL_WIDTH:16] = 0;
-      assign audgen_sampdata[15-SIGNED_CHANNEL_WIDTH:0]  = 0;
-    end
-  endgenerate
-
-  // sync_fifo #(
-  //     .WIDTH(32)
-  // ) sync_fifo (
-  //     .clk_write(clk_audio),
-  //     .clk_read (audio_sclk),
-
-  //     .write_en(write_en),
-  //     .data(audgen_sampdata),
-  //     .data_s(audgen_sampdata_s)
-  // );
-
-  // reg write_en = 0;
-  // reg [CHANNEL_WIDTH - 1:0] prev_left;
-  // reg [CHANNEL_WIDTH - 1:0] prev_right;
-
-  // // Mark write when necessary
-  // always @(posedge clk_audio) begin
-  //   prev_left  <= audio_l;
-  //   prev_right <= audio_r;
-
-  //   write_en   <= 0;
-
-  //   if (audio_l != prev_left || audio_r != prev_right) begin
-  //     write_en <= 1;
-  //   end
-  // end
-
-  // wire [31:0] audgen_sampdata_s;
-
-  reg [31:0] audgen_sampshift;
-  reg [ 4:0] audio_lrck_cnt;
   always @(posedge audio_sclk) begin
-    // output the next bit
-    audio_dac <= audgen_sampshift[31];
-
-    // 48khz * 64
+    // The next channel's sign bit stays in the shifter during padding.
+    audio_dac <= audio_lrck_cnt < 16 ? audgen_sampshift[31] : 1'b0;
     audio_lrck_cnt <= audio_lrck_cnt + 1'b1;
     if (audio_lrck_cnt == 31) begin
-      // switch channels
       audio_lrck <= ~audio_lrck;
-
-      // Reload sample shifter
-      if (~audio_lrck) begin
-        audgen_sampshift <= audgen_sampdata;
-      end
+      if (!audio_lrck) audgen_sampshift <= {right, left};
     end else if (audio_lrck_cnt < 16) begin
-      // only shift for 16 clocks per channel
       audgen_sampshift <= {audgen_sampshift[30:0], 1'b0};
     end
   end
 
   initial begin
     // Verify parameters
-    if (CHANNEL_WIDTH > 16) begin
-      $error("CHANNEL_WIDTH must be <= 16. Received %d", CHANNEL_WIDTH);
+    if (CHANNEL_WIDTH < 1 || CHANNEL_WIDTH > 16) begin
+      $error("CHANNEL_WIDTH must be between 1 and 16. Received %d", CHANNEL_WIDTH);
     end
 
     if (SIGNED_INPUT != 0 && SIGNED_INPUT != 1) begin

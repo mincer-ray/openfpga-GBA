@@ -42,11 +42,8 @@ jobs:
           echo "version=$NEW" >> "$GITHUB_OUTPUT"
           echo "Bumped $CURRENT → $NEW"
 
-      - name: Compile
-        run: docker run --rm -v ${{ github.workspace }}:/build -w /build raetro/quartus:21.1 quartus_sh -t generate.tcl
-
-      - name: Reverse bitstream
-        run: python3 scripts/reverse_bitstream.py src/fpga/build/output_files/ap_core.rbf pkg/Cores/mincer_ray.GBA/bitstream.rbf_r
+      - name: Build and verify timing
+        run: ./scripts/build.sh
 
       - name: Commit version bump
         run: |
@@ -68,44 +65,13 @@ jobs:
           files: mincer_ray.GBA_${{ steps.version.outputs.version }}.zip
           generate_release_notes: true
 
-      - name: Extract timing closure failures
-        if: always()
-        run: |
-          STA="src/fpga/build/output_files/ap_core.sta.summary"
-          if [ -f "$STA" ]; then
-            awk '
-              /^Type/  { type_line = $0 }
-              /^Slack/ { slack_line = $0; sub(/^Slack *: */, "", slack_line); slack = slack_line + 0 }
-              /^TNS/   {
-                tns_line = $0; sub(/^TNS *: */, "", tns_line); tns = tns_line + 0
-                if (slack < 0) {
-                  print type_line
-                  print "Slack: " slack_line
-                  print "TNS:   " tns_line
-                  print ""
-                }
-                type_line = ""; slack = 0
-              }
-            ' "$STA" > timing.txt
-          fi
-          if [ ! -s timing.txt ]; then
-            echo "No timing closure failures." > timing.txt
-          fi
-
       - name: Upload timing report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: timing
-          path: timing.txt
-
-      - name: Check custom STA reports
-        if: always()
-        run: |
-          echo "=== Custom STA reports ==="
-          ls -la build_output/reports/ 2>/dev/null || echo "No custom STA reports directory found"
-          echo "=== Output files ==="
-          ls -la src/fpga/build/output_files/*.rpt src/fpga/build/output_files/*.summary 2>/dev/null || true
+          path: build_output/timing.txt
+          if-no-files-found: ignore
 
       - name: Upload reports
         if: always()

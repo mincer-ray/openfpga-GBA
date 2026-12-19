@@ -2,15 +2,16 @@
 //
 // Input:  74.25 MHz (Pocket clk_74a)
 //
-// Unified PLL (sys_pll_i) — all four clocks from a single fractional PLL:
-//   Out 0:  100.663296 MHz (0 deg)          — GBA system clock (6 * 2^24 Hz)
+// Unified PLL (sys_pll_i) — all six clocks from a single fractional PLL:
+//   Out 0:  100.663296 MHz (0 deg)          — GBA memory/service clock (6x)
 //   Out 1:  100.663296 MHz (~248 deg, 6831 ps) — SDRAM clock (DDR-forwarded to dram_clk pin)
 //   Out 2:  8.388608 MHz (0 deg)            — Video pixel clock (2× GBA dot clock)
 //   Out 3:  8.388608 MHz (90 deg)           — Video pixel clock (DDR)
-//   Out 4:  Unused (reserved)
+//   Out 4:  16.777216 MHz (0 deg)           — fixed native/reference clock
+//   Out 5:  33.554432 MHz (0 deg)           — optional 2x execution clock
 //
 // VCO = 6 × 100,663,296 = 603,979,776 Hz (fractional-N)
-// C0=6, C1=6 (phase-shifted), C2=72, C3=72 (phase-shifted)
+// C0=6, C1=6 (phase-shifted), C2=72, C3=72 (phase-shifted), C4=36, C5=18
 // Single PLL frees the second fPLL for future use.
 
 `timescale 1ns/10ps
@@ -22,13 +23,15 @@ module mf_pllbase_0002 (
 	output wire outclk_2,
 	output wire outclk_3,
 	output wire outclk_4,
+	output wire outclk_5,
 	output wire locked
 );
 
-	// All four clocks from a single fractional PLL.
+	// All clocks from a single fractional PLL; output5 is static 2x execution.
 	// VCO = 6 × 100,663,296 = 603,979,776 Hz
 	// C0=6 → 100.663296 MHz, C1=6 → 100.663296 MHz (~248°, 6831 ps)
 	// C2=72 → 8.388608 MHz,  C3=72 → 8.388608 MHz (90°)
+	// C4=36 → 16.777216 MHz
 	// This frees the second fPLL, allowing SDRAM phase tuning.
 
 	// ---- Unified PLL — sys + vid from single VCO ----
@@ -36,7 +39,7 @@ module mf_pllbase_0002 (
 		.fractional_vco_multiplier("true"),
 		.reference_clock_frequency("74.25 MHz"),
 		.operation_mode("normal"),
-		.number_of_clocks(4),
+		.number_of_clocks(6),
 		.output_clock_frequency0("100.663296 MHz"),
 		.phase_shift0("0 ps"),
 		.duty_cycle0(50),
@@ -49,10 +52,10 @@ module mf_pllbase_0002 (
 		.output_clock_frequency3("8.388608 MHz"),
 		.phase_shift3("29802 ps"),
 		.duty_cycle3(50),
-		.output_clock_frequency4("0 MHz"),
+		.output_clock_frequency4("16.777216 MHz"),
 		.phase_shift4("0 ps"),
 		.duty_cycle4(50),
-		.output_clock_frequency5("0 MHz"),
+		.output_clock_frequency5("33.554432 MHz"),
 		.phase_shift5("0 ps"),
 		.duty_cycle5(50),
 		.output_clock_frequency6("0 MHz"),
@@ -95,13 +98,11 @@ module mf_pllbase_0002 (
 		.pll_subtype("General")
 	) sys_pll_i (
 		.rst      (rst),
-		.outclk   ({outclk_3, outclk_2, outclk_1, outclk_0}),
+		.outclk   ({outclk_5, outclk_4, outclk_3, outclk_2, outclk_1, outclk_0}),
 		.locked   (locked),
 		.fboutclk ( ),
 		.fbclk    (1'b0),
 		.refclk   (refclk)
 	);
-
-	assign outclk_4 = 1'b0;
 
 endmodule

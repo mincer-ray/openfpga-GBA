@@ -1,17 +1,19 @@
 library IEEE;
-use IEEE.std_logic_1164.all;  
-use IEEE.numeric_std.all;     
+use IEEE.std_logic_1164.all;
+use IEEE.numeric_std.all;
 
 use work.pProc_bus_gba.all;
 use work.pReg_gba_keypad.all;
 
 entity gba_joypad is
-   port 
+   port
    (
-      clk100     : in    std_logic;  
-      gb_bus     : inout proc_bus_gb_type := ((others => 'Z'), (others => 'Z'), (others => 'Z'), 'Z', 'Z', 'Z', "ZZ", "ZZZZ", 'Z');
+      clk100     : in    std_logic;
+      gb_bus     : in    proc_bus_gb_type;
+      wired_out  : out   std_logic_vector(proc_buswidth-1 downto 0) := (others => '0');
+      wired_done : out   std_logic;
       IRP_Joypad : out   std_logic := '0';
-                 
+
       KeyA       : in std_logic;
       KeyB       : in std_logic;
       KeySelect  : in std_logic;
@@ -22,8 +24,7 @@ entity gba_joypad is
       KeyDown    : in std_logic;
       KeyR       : in std_logic;
       KeyL       : in std_logic;
-      
-      cpu_done   : in std_logic
+      stop_wake  : out std_logic := '0'
    );
 end entity;
 
@@ -32,30 +33,43 @@ architecture arch of gba_joypad is
    signal REG_KEYINPUT  : std_logic_vector(KEYINPUT.upper downto KEYINPUT.lower) := (others => '0');
    signal REG_KEYCNT    : std_logic_vector(KEYCNT  .upper downto KEYCNT  .lower) := (others => '0');
 
-   signal debug_cnt : integer := 0;
-   
+   type t_reg_wired_or is array(0 to 1) of std_logic_vector(31 downto 0);
+   signal reg_wired_or    : t_reg_wired_or;
+   signal reg_wired_done  : unsigned(0 to 1);
+
+   signal selected_pressed : std_logic_vector(9 downto 0);
+   signal key_match : std_logic;
+
    signal Keys    : std_logic_vector(KEYINPUT.upper downto KEYINPUT.lower) := (others => '0');
    signal Keys_1  : std_logic_vector(KEYINPUT.upper downto KEYINPUT.lower) := (others => '0');
-   
+
    signal REG_KEYCNT_1 : std_logic_vector(KEYCNT  .upper downto KEYCNT  .lower) := (others => '0');
 
-begin 
+begin
 
-   iReg_KEYINPUT  : entity work.eProcReg_gba generic map (KEYINPUT) port map  (clk100, gb_bus, REG_KEYINPUT);  
-   iReg_KEYCNT    : entity work.eProcReg_gba generic map (KEYCNT  ) port map  (clk100, gb_bus, REG_KEYCNT, REG_KEYCNT);  
+   iReg_KEYINPUT  : entity work.eProcReg_gba generic map (KEYINPUT) port map  (clk100, gb_bus, reg_wired_or(0), reg_wired_done(0), REG_KEYINPUT);
+   iReg_KEYCNT    : entity work.eProcReg_gba generic map (KEYCNT  ) port map  (clk100, gb_bus, reg_wired_or(1), reg_wired_done(1), REG_KEYCNT and x"C3FF", REG_KEYCNT);
 
+   wired_out <= reg_wired_or(0) or reg_wired_or(1);
+   wired_done <= reg_wired_done(0) or reg_wired_done(1);
+
+   -- Only selected buttons participate in either KEYCNT condition.
+   selected_pressed <= (not Keys(9 downto 0)) and REG_KEYCNT(25 downto 16);
+   key_match <= '1' when
+      (REG_KEYCNT(31) = '1' and selected_pressed = REG_KEYCNT(25 downto 16)) or
+      (REG_KEYCNT(31) = '0' and unsigned(selected_pressed) /= 0) else '0';
    REG_KEYINPUT <= Keys;
-   
+
    process (clk100)
    begin
       if rising_edge(clk100) then
 
          IRP_Joypad <= '0';
-         
+
          Keys_1       <= Keys;
-         REG_KEYCNT_1 <= REG_KEYCNT;
-         
-         Keys(0) <= not KeyA; 
+         REG_KEYCNT_1 <= REG_KEYCNT and x"C3FF";
+
+         Keys(0) <= not KeyA;
          Keys(1) <= not KeyB;
          Keys(2) <= not KeySelect;
          Keys(3) <= not KeyStart;
@@ -65,28 +79,14 @@ begin
          Keys(7) <= not KeyDown;
          Keys(8) <= not KeyR;
          Keys(9) <= not KeyL;
-         
-         if (Keys_1 /= Keys or REG_KEYCNT_1 /= REG_KEYCNT) then
-            if (REG_KEYCNT(30) = '1') then
-               if (REG_KEYCNT(31) = '1') then -- logical and
-                  if ((not Keys(9 downto 0)) = REG_KEYCNT(25 downto 16)) then
-                     IRP_Joypad <= '1';
-                  end if;
-               else -- logical or
-                  if (unsigned((not Keys(9 downto 0)) and REG_KEYCNT(25 downto 16)) /= 0) then
-                     IRP_Joypad <= '1';
-                  end if;
-               end if;
-            end if;
+         Keys(KEYINPUT.upper downto 10) <= (others => '0');
+
+         -- STOP uses the button condition even with KEYCNT bit 14 clear.
+         -- IE.KEYPAD gates wake in gba_top. Bit 14 enables normal IRQs only.
+         stop_wake <= key_match;
+         if Keys_1 /= Keys or REG_KEYCNT_1 /= (REG_KEYCNT and x"C3FF") then
+            IRP_Joypad <= key_match and REG_KEYCNT(30);
          end if;
-         
       end if;
-   end process; 
-    
-
+   end process;
 end architecture;
-
-
-
-
-

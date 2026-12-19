@@ -1,7 +1,6 @@
 # mGBA Suite Pocket Benchmark Workflow
 
-This directory contains the reproducible pieces for the save-file benchmark
-path described in `debug.md`.
+Build the autorun GBA benchmark, run it on a Pocket and parse the results from its save file.
 
 ## Upstream Reference
 
@@ -18,9 +17,6 @@ Apply the autorun/report patch:
 ```bash
 git -C reference/repos/mgba-suite apply ../../../benchmarks/mgba-suite/mgba-suite-bench.patch
 ```
-
-In this workspace the clone already lives at `reference/repos/mgba-suite` and
-has this patch applied in its working tree.
 
 ## Build Autorun ROM With Docker
 
