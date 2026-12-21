@@ -34,6 +34,7 @@ entity gba_top is
       allowUnpause          : in     std_logic;
       inPause               : out    std_logic;
       GBA_lockspeed         : in     std_logic;  -- 1 = 100% speed, 0 = max speed
+      multiboot             : in     std_logic := '0'; -- 1 = start in EWRAM at the first GBA_on rise
       GBA_cputurbo          : in     std_logic;  -- 1 = cpu free running, all other 16 mhz
       GBA_flash_1m          : in     std_logic;  -- 1 when string "FLASH1M_V" is anywhere in gamepak
       Underclock            : in     std_logic_vector(1 downto 0);
@@ -700,6 +701,7 @@ begin
       increaseSSHeaderCount => increaseSSHeaderCount,
       save                  => savestate_savestate,
       load                  => savestate_loadstate,
+      multiboot             => multiboot,
       savestate_address     => savestate_address,
       savestate_busy        => savestate_busy,      
 

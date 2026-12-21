@@ -109,6 +109,26 @@
             "value": 2
           }
         ]
+      },
+      {
+        "name": "Boot Multiboot File",
+        "id": 30,
+        "type": "list",
+        "enabled": true,
+        "address": "0x98",
+        "persist": true,
+        "writeonly": true,
+        "defaultval": 0,
+        "options": [
+          {
+            "name": "Off",
+            "value": 0
+          },
+          {
+            "name": "On",
+            "value": 1
+          }
+        ]
       }
     ],
     "messages": []

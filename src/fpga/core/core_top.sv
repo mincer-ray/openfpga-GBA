@@ -498,14 +498,29 @@ wire save_loader_wr = ingress_accept && ingress_dest == INGRESS_SAVE && !cart_mo
 wire [27:0] save_loader_addr = ingress_addr;
 wire [15:0] save_loader_data = ingress_data;
 
+// Multiboot slot at 0x12000000: ROM offset 0x2000000 plus the ROM SDRAM base
+// is EWRAM. Kept out of the ROM size and save detection.
+wire payload_ingress = ingress_dest == INGRESS_ROM && ingress_addr[27:25] == 3'd1;
+wire payload_wr = ingress_accept && payload_ingress;
+reg payload_received;
+always @(posedge clk_sys) begin
+    if (~pll_core_locked || new_dataslot_load_start)
+        payload_received <= 1'b0;
+    else if (payload_wr)
+        payload_received <= 1'b1;
+end
+
 wire bios_ingress_busy;
 wire save_loader_ready;
 wire save_writes_idle;
 wire sdram_ready, sdram_wr_pending, ss_write_reserve, save_init_wr_req;
+wire backup_wr_req;
+wire save_area_wr_req = save_init_wr_req || backup_wr_req;
 wire boot_wr_blocked = sdram_wr_pending || ss_write_reserve;
 assign ingress_ready = ingress_dest == INGRESS_BIOS ? !bios_ingress_busy :
                        ingress_dest == INGRESS_SAVE ? save_loader_ready :
-                       cart_mode || (sdram_ready && !boot_wr_blocked && !save_init_wr_req);
+                       (cart_mode && !payload_ingress) ||
+                       (sdram_ready && !boot_wr_blocked && !save_area_wr_req);
 assign ingress_fence_ready = save_writes_idle && !bios_ingress_busy &&
                              sdram_ready && !sdram_wr_pending;
 
@@ -532,20 +547,35 @@ wire [31:0] slot_rdata;
 wire slot_live;
 synch_3 slot_live_sync(.i(cart_mode), .o(slot_live), .clk(clk_gba_exec));
 
+// The save backup borrows the sequencer while the guest is held in reset.
+wire backup_owner, backup_req, backup_rnw;
+wire [27:0] backup_addr;
+wire [7:0] backup_wdata;
+wire cart_done;
+
 gamepak physical_cart (
     .clk(clk_sys), .enable(slot_enabled && loader_drained && sdram_ready),
-    .guest_reset(reset_gba || !slot_requested), .wr_pending(boot_wr_blocked),
+    .guest_reset((reset_gba && !backup_owner) || !slot_requested), .wr_pending(boot_wr_blocked),
     .rom_wr(slot_rom_wr), .rom_index(slot_index), .rom_data(slot_rom_data), .loaded(slot_loaded),
     .invalid(slot_invalid), .progress(slot_progress),
-    .req(slot_req), .addr(slot_addr), .rnw(slot_rnw), .word_access(slot_32),
-    .wdata(slot_wdata), .dma3(slot_dma3), .done(slot_done), .rdata(slot_rdata),
+    .req(backup_owner ? backup_req : slot_req), .addr(backup_owner ? backup_addr : slot_addr),
+    .rnw(backup_owner ? backup_rnw : slot_rnw), .word_access(slot_32),
+    .wdata(backup_owner ? backup_wdata : slot_wdata), .dma3(slot_dma3), .done(cart_done), .rdata(slot_rdata),
     .ad_in({cart_tran_bank2, cart_tran_bank3}), .high_in(cart_tran_bank1),
     .ad_out(slot_ad), .high_out(slot_high), .ad_oe(slot_ad_oe), .high_oe(slot_high_oe),
     .cs_n(slot_cs_n), .cs2_n(slot_cs2_n), .rd_n(slot_rd_n), .wr_n(slot_wr_n)
 );
-wire rom_loader_wr = cart_mode ? slot_rom_wr : ingress_accept && ingress_dest == INGRESS_ROM;
+assign slot_done = cart_done && !backup_owner;
+
+// The cart copy starts after the fence, so it never overlaps payload writes.
+wire rom_loader_wr = cart_mode ? slot_rom_wr : ingress_accept && ingress_dest == INGRESS_ROM && !payload_ingress;
 wire [27:0] rom_loader_addr = cart_mode ? {3'b0, slot_index, 1'b0} : ingress_addr;
 wire [15:0] rom_loader_data = cart_mode ? slot_rom_data : ingress_data;
+// The BIOS writes transfer mode 2 (Normal) and slave ID 1 to header 0xC4.
+wire boot_sdram_wr = rom_loader_wr || payload_wr;
+wire [27:0] boot_sdram_addr = payload_wr ? ingress_addr : rom_loader_addr;
+wire [15:0] boot_sdram_data = !payload_wr ? rom_loader_data :
+                              ingress_addr[24:0] == 25'hC4 ? 16'h0102 : ingress_data;
 
 // ---- BIOS loading ----
 wire        bios_32_wr;
@@ -600,7 +630,7 @@ save_import save_importer (
     .psram_read_en           ( psram_read_en ),
     .psram_word_addr         ( psram_word_addr ),
     .save_write_data         ( save_write_data ),
-    .rom_loader_wr           ( rom_loader_wr ),
+    .rom_loader_wr           ( boot_sdram_wr ),
     .sdram_wr_pending        ( boot_wr_blocked ),
     .save_init_wr_req        ( save_init_wr_req ),
     .save_init_wr_addr       ( save_init_wr_addr ),
@@ -620,9 +650,12 @@ synch_3 s_save_ready(.i(save_sdram_init_done), .o(save_ready_74a), .clk(clk_74a)
 wire slot10_read_ready = slot_load_complete && save_ready_74a;
 wire slot11_read_ready = slot_load_complete && rtc_ready_74a;
 // Block stale data even if the host reads the slot after a rejection.
-wire save_read_allowed = !cart_selected &&
-                         (bridge_addr[27:24] != 4'h0 || slot10_read_ready) &&
-                         (bridge_addr[27:24] != 4'h1 || slot11_read_ready);
+// The cart save backup is exported through the same window.
+wire backup_export;
+wire save_read_allowed = (!cart_selected &&
+                          (bridge_addr[27:24] != 4'h0 || slot10_read_ready) &&
+                          (bridge_addr[27:24] != 4'h1 || slot11_read_ready)) ||
+                         (backup_export && bridge_addr[27:24] == 4'h0);
 wire        save_unloader_rd;
 wire [27:0] save_unloader_addr;
 wire [15:0] save_unloader_data;
@@ -738,17 +771,19 @@ wire [24:0] sdram_rd_addr_mux;
 
 // Channel 1 writes use 16-bit word addresses, reads use 32-bit word addresses.
 localparam [24:0] GBA_ROM_SDRAM_WORD_OFFSET = 25'd262144; // 0x80000 bytes / 2
-wire [24:0] rom_word_addr = rom_loader_addr[25:1] + GBA_ROM_SDRAM_WORD_OFFSET;
+wire [24:0] rom_word_addr = boot_sdram_addr[25:1] + GBA_ROM_SDRAM_WORD_OFFSET;
+wire [24:0] backup_wr_addr;
+wire [15:0] backup_wr_data;
 
 sdram_ch1_arbiter ch1_arbiter (
     .clk_sys                 ( clk_sys ),
     .pll_core_locked         ( pll_core_locked ),
-    .rom_loader_wr           ( rom_loader_wr ),
+    .rom_loader_wr           ( boot_sdram_wr ),
     .rom_word_addr           ( rom_word_addr ),
-    .rom_loader_data         ( rom_loader_data ),
-    .save_init_wr_req        ( save_init_wr_req ),
-    .save_init_wr_addr       ( save_init_wr_addr ),
-    .save_init_wr_data       ( save_init_wr_data ),
+    .rom_loader_data         ( boot_sdram_data ),
+    .save_init_wr_req        ( save_area_wr_req ),
+    .save_init_wr_addr       ( backup_wr_req ? backup_wr_addr : save_init_wr_addr ),
+    .save_init_wr_data       ( backup_wr_req ? backup_wr_data : save_init_wr_data ),
     .ss_sdram_wr_req         ( ss_sdram_wr_req ),
     .ss_sdram_wr_addr        ( ss_sdram_wr_addr ),
     .ss_sdram_wr_data        ( ss_sdram_wr_data ),
@@ -836,6 +871,7 @@ wire [24:0] max_rom_addr = {1'b0, last_rom_halfword[24:1]} + last_rom_halfword[0
 // In cartridge mode this stream runs after dataslot_allcomplete.
 wire [31:0] detected_cart_id;
 wire        det_cart_id_valid;
+wire        det_sram_or_flash;
 
 save_type_detector save_det (
     .clk             ( clk_sys ),
@@ -848,6 +884,7 @@ save_type_detector save_det (
 
     // Results
     .flash_1m        ( det_flash_1m ),
+    .sram_or_flash   ( det_sram_or_flash ),
     .cart_id         ( detected_cart_id ),
     .cart_id_valid   ( det_cart_id_valid )
 );
@@ -1019,11 +1056,20 @@ wire dataslot_allcomplete_1x;
 synch_3 s_allcomplete_1x(dataslot_allcomplete, dataslot_allcomplete_1x, clk_gba_exec);
 wire save_data_loaded_1x;
 synch_3 s_save_data_loaded_1x(save_data_received, save_data_loaded_1x, clk_gba_exec);
+// Multiboot starts in EWRAM once per load, after the cart save backup.
+// The guest stays in reset if the backup fails.
+wire multiboot_enabled_sys;
+wire multiboot = multiboot_enabled_sys && payload_received;
+wire backup_ok, backup_failed;
 // Only SD games need the emulated save area initialized. slot_loaded
 // includes the BIOS fence, ROM header check and final SDRAM write drain.
-wire boot_ready = cart_mode ? slot_loaded : save_sdram_init_done;
-wire boot_ready_1x;
+// EEPROM and no-save carts can't be backed up.
+wire backup_run = cart_mode && multiboot && slot_loaded && det_sram_or_flash;
+wire backup_refused = cart_mode && multiboot && slot_loaded && !det_sram_or_flash;
+wire boot_ready = cart_mode ? slot_loaded && (!multiboot || backup_ok) : save_sdram_init_done;
+wire boot_ready_1x, multiboot_1x;
 synch_3 s_boot_ready_1x(boot_ready, boot_ready_1x, clk_gba_exec);
+synch_3 s_multiboot_1x(multiboot, multiboot_1x, clk_gba_exec);
 
 // ---- GBA Reset ----
 // Keep the guest in reset until both APF and the selected boot path finish.
@@ -1154,6 +1200,15 @@ wire            savestate_load_err;
 
 wire            osnotify_inmenu;
 
+wire            target_dataslot_openfile;
+wire            target_dataslot_write;
+wire            target_dataslot_done;
+wire    [2:0]   target_dataslot_err;
+wire    [15:0]  target_dataslot_id;
+wire    [31:0]  target_dataslot_bridgeaddr;
+wire    [31:0]  target_dataslot_length;
+wire    [31:0]  target_buffer_param_struct;
+
 wire    [9:0]   datatable_addr;
 wire            datatable_wren;
 wire    [31:0]  datatable_data;
@@ -1227,19 +1282,19 @@ core_bridge_cmd icb (
 
     .osnotify_inmenu        ( osnotify_inmenu ),
 
-    // Only the host initiates file transfers in this core.
+    // The core only initiates file transfers for the cart save backup.
     .target_dataslot_read       ( 1'b0 ),
-    .target_dataslot_write      ( 1'b0 ),
+    .target_dataslot_write      ( target_dataslot_write ),
     .target_dataslot_getfile    ( 1'b0 ),
-    .target_dataslot_openfile   ( 1'b0 ),
+    .target_dataslot_openfile   ( target_dataslot_openfile ),
     .target_dataslot_ack        (),
-    .target_dataslot_done       (),
-    .target_dataslot_err        (),
-    .target_dataslot_id         ( 16'd0 ),
+    .target_dataslot_done       ( target_dataslot_done ),
+    .target_dataslot_err        ( target_dataslot_err ),
+    .target_dataslot_id         ( target_dataslot_id ),
     .target_dataslot_slotoffset ( 32'd0 ),
-    .target_dataslot_bridgeaddr ( 32'd0 ),
-    .target_dataslot_length     ( 32'd0 ),
-    .target_buffer_param_struct ( 32'd0 ),
+    .target_dataslot_bridgeaddr ( target_dataslot_bridgeaddr ),
+    .target_dataslot_length     ( target_dataslot_length ),
+    .target_buffer_param_struct ( target_buffer_param_struct ),
     .target_buffer_resp_struct  ( 32'd0 ),
 
     .datatable_addr         ( datatable_addr ),
@@ -1247,6 +1302,46 @@ core_bridge_cmd icb (
     .datatable_data         ( datatable_data ),
     .datatable_q            ( datatable_q )
 
+);
+
+// ---- Cart save backup ----
+wire [31:0] backup_path_data;
+
+cart_save_backup save_backup (
+    .clk_sys             ( clk_sys ),
+    .run                 ( backup_run ),
+    .flash_1m            ( det_flash_1m ),
+    .game_code           ( detected_cart_id ),
+    .bus_owner           ( backup_owner ),
+    .bus_req             ( backup_req ),
+    .bus_addr            ( backup_addr ),
+    .bus_rnw             ( backup_rnw ),
+    .bus_wdata           ( backup_wdata ),
+    .bus_done            ( cart_done ),
+    .bus_rdata           ( slot_rdata[7:0] ),
+    .sdram_wr_blocked    ( boot_wr_blocked || boot_sdram_wr || save_init_wr_req ),
+    .sdram_wr_req        ( backup_wr_req ),
+    .sdram_wr_addr       ( backup_wr_addr ),
+    .sdram_wr_data       ( backup_wr_data ),
+    .succeeded           ( backup_ok ),
+    .failed              ( backup_failed ),
+
+    .clk_74a             ( clk_74a ),
+    .rtc_valid           ( rtc_valid ),
+    .rtc_date_bcd        ( rtc_date_bcd ),
+    .rtc_time_bcd        ( rtc_time_bcd ),
+    .target_openfile     ( target_dataslot_openfile ),
+    .target_write        ( target_dataslot_write ),
+    .target_id           ( target_dataslot_id ),
+    .target_bridgeaddr   ( target_dataslot_bridgeaddr ),
+    .target_length       ( target_dataslot_length ),
+    .target_param_struct ( target_buffer_param_struct ),
+    .target_done         ( target_dataslot_done ),
+    .target_err          ( target_dataslot_err ),
+    .bridge_rd           ( bridge_rd ),
+    .bridge_addr         ( bridge_addr ),
+    .path_rd_data        ( backup_path_data ),
+    .export_active       ( backup_export )
 );
 
 // A new game/data load can stream slots in any order. Reset save-import
@@ -1299,6 +1394,7 @@ always @(*) begin
     casez (bridge_addr[31:24])
         8'h2?: bridge_rd_data = save_read_allowed ? save_read_bridge_data : 32'd0;
         8'h4?: bridge_rd_data = ss_bridge_rd_data;
+        8'h6?: bridge_rd_data = backup_path_data;
         8'hF8: bridge_rd_data = cmd_bridge_rd_data;
         default: bridge_rd_data = 32'd0;
     endcase
@@ -1366,6 +1462,8 @@ reg [1:0] ff_mode = 0;    // 0 = Hold, 1 = Toggle, 2 = Disabled
 reg ff_audio = 0;         // Play the accelerated stereo mix during fast-forward
 reg [1:0] turbo_mode = 0; // 0 = Disabled, 1 = Turbo A, 2 = Turbo B
 reg [2:0] color_mode = 0; // 0 = Off, 1 = GBA 2.2, 2 = GBA 1.6, 3 = NDS 1.6, 4 = VBA 1.4
+reg multiboot_option = 0;  // Boot the multiboot payload instead of the BIOS
+reg multiboot_enabled = 0; // The option as of the last launch
 
 reg [13:0] reset_counter = 0;
 wire       core_reset = (reset_counter != 0);
@@ -1381,14 +1479,21 @@ always @(posedge clk_74a) begin
         32'h88: turbo_mode     <= bridge_wr_data[1:0];
         32'h90: color_mode <= (bridge_wr_data <= 32'd4) ? bridge_wr_data[2:0] : 3'd0;
         32'h94: ff_audio       <= bridge_wr_data[0];
+        32'h98: multiboot_option <= bridge_wr_data[0];
         default: ;
         endcase
     end
+
+    // Persisted settings arrive before Reset Exit. Latch only in reset so
+    // the backup runs before the game, and changes apply at next launch.
+    if (!reset_n)
+        multiboot_enabled <= multiboot_option;
 end
 
 // The fast-forward supervisor runs on the fixed service clock.
 wire ff_audio_s;
 synch_3 ff_audio_sync(ff_audio, ff_audio_s, clk_sys);
+synch_3 multiboot_enabled_sync(multiboot_enabled, multiboot_enabled_sys, clk_sys);
 
 // ---- Synchronize remaining settings into the selected execution domain ----
 wire [1:0] ff_mode_s;
@@ -1420,10 +1525,10 @@ synch_3 game_sleep_sync (.i(game_sleep), .o(game_sleep_vid), .clk(clk_vid));
 
 // Display only. These slowly changing bits never feed the loader or CPU.
 // A selected slot isn't enabled until APF releases reset.
-wire cart_error = slot_invalid || (reset_n_sys && !slot_requested);
+wire cart_error = slot_invalid || (reset_n_sys && !slot_requested) || backup_failed || backup_refused;
 wire [9:0] cart_video;
 synch_3 #(.WIDTH(10)) cart_video_sync (
-    .i({cart_mode && !slot_loaded, cart_error, slot_progress}),
+    .i({cart_mode && !boot_ready, cart_error, slot_progress}),
     .o(cart_video), .clk(clk_vid)
 );
 
@@ -1565,7 +1670,7 @@ reg [3:0] guest_starting = 4'hf;
 always @(posedge clk_sys)
     guest_starting <= {guest_starting[2:0], reset_gba};
 wire state_engine_busy = ss_busy || guest_starting[3];
-wire state_wr_blocked = sdram_wr_pending || rom_loader_wr || save_init_wr_req || !sdram_ready;
+wire state_wr_blocked = sdram_wr_pending || boot_sdram_wr || save_area_wr_req || !sdram_ready;
 
 // The last entry captured is the first read on restore. Translate only
 // this header so SD states and the fixed APF byte count stay unchanged.
@@ -1650,6 +1755,7 @@ gba_pocket_split #(
 
     .GBA_on               ( ~reset_gba ),
     .GBA_lockspeed        ( 1'b1 ),
+    .multiboot            ( multiboot_1x ),
     .ff_select            ( ff_select ),
     .ff_phase_mask        ( ff_phase_mask ),
     .ff_fill_inhibit      ( ff_fill_inhibit ),

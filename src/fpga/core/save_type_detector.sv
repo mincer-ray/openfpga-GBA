@@ -28,6 +28,7 @@ module save_type_detector (
 
     // Detection results
     output reg         flash_1m,        // 1 = 128K Flash (detected "FLASH1M_V")
+    output reg         sram_or_flash,   // 1 = SRAM or Flash save string found
 
     // Cart ID captured from ROM header at byte offset 0xAC-0xAF
     // Stored big-endian (MiSTer-compatible) for cart_quirks matching
@@ -52,10 +53,17 @@ module save_type_detector (
 
     reg [63:0] str;
 
+    // 9-byte window, so FLASH512_V is matched on its last nine bytes
+    function automatic declares_sram_or_flash(input [71:0] w);
+        declares_sram_or_flash = w[47:0] == "SRAM_V" || w[63:0] == "SRAM_F_V" ||
+                                 w[55:0] == "FLASH_V" || w == "LASH512_V" || w == "FLASH1M_V";
+    endfunction
+
     always @(posedge clk) begin
         if (reset) begin
             str           <= 64'd0;
             flash_1m      <= 1'b0;
+            sram_or_flash <= 1'b0;
             cart_id       <= 32'd0;
             cart_id_valid <= 1'b0;
         end else if (rom_wr) begin
@@ -64,6 +72,9 @@ module save_type_detector (
                 flash_1m <= 1'b1;
             if ({str[55:0], rom_data[7:0], rom_data[15:8]} == "FLASH1M_V")
                 flash_1m <= 1'b1;
+            if (declares_sram_or_flash({str, rom_data[7:0]}) ||
+                declares_sram_or_flash({str[55:0], rom_data[7:0], rom_data[15:8]}))
+                sram_or_flash <= 1'b1;
 
             // Shift in new bytes
             str <= {str[47:0], rom_data[7:0], rom_data[15:8]};

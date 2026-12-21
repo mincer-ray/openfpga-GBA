@@ -40,6 +40,25 @@
         "nonvolatile": true,
         "address": "0x21000000",
         "size_exact": 16
+      },
+      {
+        "name": "Multiboot",
+        "id": 5,
+        "required": false,
+        "parameters": "0x88",
+        "filename": "multiboot.mb",
+        "extensions": ["mb"],
+        "address": "0x12000000",
+        "size_maximum": "0x40000"
+      },
+      {
+        "name": "Cart Save Backup",
+        "id": 12,
+        "required": false,
+        "parameters": "0x00",
+        "deferload": true,
+        "extensions": ["sav"],
+        "size_maximum": "0x20000"
       }
     ]
   }

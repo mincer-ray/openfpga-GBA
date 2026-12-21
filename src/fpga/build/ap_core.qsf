@@ -861,6 +861,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE ../core/save_import.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../core/save_export.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../core/cart_quirks.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../core/gamepak.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../core/cart_save_backup.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../core/rtc_persistence.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../core/rtc_export.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../core/save_state_controller.sv
@@ -926,4 +927,4 @@ set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to port_tran_sck
 set_instance_assignment -name WEAK_PULL_UP_RESISTOR ON -to port_tran_sd
 set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 4
-set_global_assignment -name SEED 18
+set_global_assignment -name SEED 21

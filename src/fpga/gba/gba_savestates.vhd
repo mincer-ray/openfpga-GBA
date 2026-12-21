@@ -26,6 +26,7 @@ entity gba_savestates is
       increaseSSHeaderCount  : in     std_logic;  
       save                   : in     std_logic;  
       load                   : in     std_logic;
+      multiboot              : in     std_logic := '0'; -- start in EWRAM at the first gb_on rise
       savestate_address      : in     integer;
       savestate_busy         : out    std_logic;
       
@@ -136,9 +137,29 @@ architecture arch of gba_savestates is
       (x"7000000", 256)
    );
    
+   -- CPU state as the BIOS leaves it when it jumps to a multiboot image (BIOS 0x0B4-0x0DC).
+   constant MULTIBOOTCOUNT : integer := 6;
+   type t_multibootreg is record
+      adr : integer range 0 to INTERNALSCOUNT - 1;
+      val : std_logic_vector(31 downto 0);
+   end record;
+   type t_multibootregs is array(0 to MULTIBOOTCOUNT - 1) of t_multibootreg;
+   constant multibootregs : t_multibootregs :=
+   (
+      (REG_SAVESTATE_PC.Adr       , x"020000C0"),
+      (REG_SAVESTATE_REGS.Adr + 13, x"03007F00"), -- SP, System
+      (REG_SAVESTATE_REGS.Adr + 14, x"02000000"), -- LR, System
+      (REG_SAVESTATE_REGS_2_13.Adr, x"03007FA0"), -- SP, IRQ
+      (REG_SAVESTATE_REGS_3_13.Adr, x"03007FE0"), -- SP, Supervisor
+      (REG_SAVESTATE_CPUMIXED.Adr , x"000003C0")  -- System mode, interrupts enabled
+   );
+
    -- RAM contents survive a game reset. Rebuild the entire shadow, including
    -- registers the next game may only partially write before taking a state.
    signal regdefault_counter : integer range 0 to REGISTERCOUNT;
+
+   -- The payload changes EWRAM as it runs, so start it once per load.
+   signal multiboot_started : std_logic := '0';
    function register_default(word_index : natural) return std_logic_vector is
    begin
       case word_index * 4 is
@@ -156,6 +177,12 @@ architecture arch of gba_savestates is
       RESET_CLEAR,
       RESET_REGISTER,
       RESET_CORE,
+      MULTIBOOT_WAITPAUSE,
+      MULTIBOOT_REGISTER,
+      MULTIBOOT_POSTFLG,
+      MULTIBOOT_BIOS,
+      MULTIBOOT_CLEARNEXT,
+      MULTIBOOT_CLEAR,
       SAVE_WAITPAUSE,
       SAVE_WAITSETTLE,
       SAVEINTERNALS_WAIT,
@@ -283,6 +310,11 @@ begin
          
          registerram_readvalid <= registerram_readen;
 
+         -- The host clears multiboot while it loads the next image.
+         if (multiboot = '0') then
+            multiboot_started <= '0';
+         end if;
+
          if (gb_on = '1' and gb_on_1 = '0') then
             register_reset <= '1';
          end if;
@@ -303,6 +335,12 @@ begin
                savetype_counter <= 0;
                if (gb_on = '0' and gb_on_1 = '1') then
                   state                <= RESET_CLEAR;
+               elsif (gb_on = '1' and gb_on_1 = '0' and multiboot = '1' and multiboot_started = '0') then
+                  multiboot_started    <= '1';
+                  -- Hold the CPU in its post-reset pause so the BIOS never runs.
+                  state                <= MULTIBOOT_WAITPAUSE;
+                  sleep_savestate      <= '1';
+                  loading_savestate    <= '1';
                else
                   if (save = '1') then
                      state                <= SAVE_WAITPAUSE;
@@ -344,6 +382,78 @@ begin
                   count <= count - 1;
                else
                   state <= IDLE;
+               end if;
+
+            -- #################
+            -- Multiboot
+            -- #################
+
+            when MULTIBOOT_WAITPAUSE =>
+               if (pause_active = '1' and memory_idle = '1') then
+                  state <= MULTIBOOT_REGISTER;
+                  count <= 0;
+               end if;
+
+            when MULTIBOOT_REGISTER =>
+               if (count < MULTIBOOTCOUNT) then
+                  internal_bus_out.adr <= std_logic_vector(to_unsigned(multibootregs(count).adr, internal_bus_out.adr'length));
+                  internal_bus_out.Din <= multibootregs(count).val;
+                  internal_bus_out.rnw <= '0';
+                  internal_bus_out.ena <= '1';
+                  count                <= count + 1;
+               else
+                  -- POSTFLG = 1, in the register shadow too.
+                  state              <= MULTIBOOT_POSTFLG;
+                  SAVE_BusAddr       <= x"4000300";
+                  SAVE_BusRnW        <= '0';
+                  SAVE_BusWriteData  <= x"00000001";
+                  SAVE_Bus_ena       <= '1';
+                  registerram_addr_w <= 16#300# / 4;
+                  registerram_DataIn <= x"00000001";
+                  registerram_we     <= "1111";
+               end if;
+
+            when MULTIBOOT_POSTFLG =>
+               if (SAVE_BusReadDone = '1') then
+                  -- BIOS read protection returns the last fetch, 0x0E4 after the boot.
+                  state        <= MULTIBOOT_BIOS;
+                  SAVE_BusAddr <= x"00000E4";
+                  SAVE_BusRnW  <= '1';
+                  SAVE_Bus_ena <= '1';
+               end if;
+
+            when MULTIBOOT_BIOS =>
+               if (SAVE_BusReadDone = '1') then
+                  state             <= MULTIBOOT_CLEARNEXT;
+                  SAVE_BusRnW       <= '0';
+                  SAVE_BusWriteData <= (others => '0');
+                  savetype_counter  <= 1; -- skip EWRAM
+               end if;
+
+            when MULTIBOOT_CLEARNEXT =>
+               if (savetype_counter < SAVETYPESCOUNT) then
+                  state        <= MULTIBOOT_CLEAR;
+                  count        <= 1;
+                  maxcount     <= savetypes(savetype_counter).count;
+                  SAVE_BusAddr <= savetypes(savetype_counter).addr;
+                  SAVE_Bus_ena <= '1';
+               else
+                  state             <= RESET_CORE;
+                  count             <= 100;
+                  loading_savestate <= '0';
+                  sleep_savestate   <= '0';
+               end if;
+
+            when MULTIBOOT_CLEAR =>
+               if (SAVE_BusReadDone = '1') then
+                  if (count < maxcount) then
+                     count        <= count + 1;
+                     SAVE_BusAddr <= std_logic_vector(unsigned(SAVE_BusAddr) + 4);
+                     SAVE_Bus_ena <= '1';
+                  else
+                     savetype_counter <= savetype_counter + 1;
+                     state            <= MULTIBOOT_CLEARNEXT;
+                  end if;
                end if;
 
             -- #################
