@@ -31,6 +31,7 @@ entity gba_pocket_split is
 
       GBA_on                : in  std_logic;
       GBA_lockspeed         : in  std_logic;
+      multiboot             : in  std_logic := '0'; -- start in EWRAM, once per load
       GBA_cputurbo          : in  std_logic;
       GBA_flash_1m          : in  std_logic;
       MaxPakAddr            : in  std_logic_vector(24 downto 0);
@@ -352,6 +353,7 @@ begin
       allowUnpause         => '1',
       inPause              => ff_paused,
       GBA_lockspeed        => GBA_lockspeed,
+      multiboot            => multiboot,
       GBA_cputurbo         => GBA_cputurbo,
       GBA_flash_1m         => GBA_flash_1m,
       Underclock           => "00",

@@ -13,6 +13,7 @@ From [MiSTer GBA core](https://github.com/MiSTer-devel/GBA_MiSTer) at the `accur
 - **Cartridge Play** - load a cartridge from the pocket slot with all core features enabled. loading a memory does NOT overwrite cart save. only manual saves update the cart. Sleep/Wake for now does not work on physical carts.
 - **Automatic RTC and Rumble** - no more force quirk toggle everything just works
 - **Link Cable** - 2/3/4p Multiplayer, GCN link, GBA wireless, Single Pak download
+- **Multiboot** - boot a multiboot program from SD with a cart in the slot, the cart save gets backed up first
 - **Filters**
 - **Color correction** — GBA 2.2, GBA 1.6, NDS 1.6, VBA 1.4
 
@@ -45,6 +46,15 @@ LEGACY (0.7.1 and below): When a game uses RTC (either detected automatically or
 For save files produced by older releases, the following tools might be able to help, but I have not tested them:
 - [mGBA](https://mgba.io/) — The built-in Save Converter tool (Tools → Save Converter) can export saves with RTC data stripped. Requires mGBA v0.10.3 or later.
 - [save-file-converter](https://github.com/euan-forrester/save-file-converter) — A web-based tool that can convert and resize save files across many retro formats.
+
+## Multiboot
+
+Put a multiboot program at `/Assets/gba/common/multiboot.mb` and turn on **Boot Multiboot File** in the core menu. The setting applies the next time the core is launched. This lets tools like Poke Transporter GB run with a cart in the slot, without a link cable transfer.
+
+Insert the cart before choosing **Play Cartridge**. Every launch backs up the cart save to `/Saves/gba/common/cart-backups/` first. If the backup fails the loading text turns red and the program does not start. If this happens, create the `cart-backups` folder on the SD card and try again.
+
+- **Reset Core** boots normally. Relaunch the core to run the program again.
+- Only SRAM and Flash saves can be backed up, EEPROM carts are not supported.
 
 ## Installation
 
