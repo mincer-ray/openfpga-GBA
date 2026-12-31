@@ -32,6 +32,7 @@ entity gba_memorymux is
       cart_rnw             : out    std_logic := '0';
       cart_addr            : out    std_logic_vector(27 downto 0) := (others => '0');
       cart_writedata       : out    std_logic_vector(7 downto 0) := (others => '0');
+      cart_writedata_hi    : out    std_logic_vector(7 downto 0) := (others => '0'); -- upper byte of a halfword store
       cart_done            : in     std_logic := '0';
       cart_readdata        : in     std_logic_vector(31 downto 0);
       
@@ -524,6 +525,7 @@ begin
       cart_32        <= '0';
       cart_rnw       <= mem_bus_rnw;
       cart_writedata <= rotate_writedata(7 downto 0);
+      cart_writedata_hi <= rotate_writedata(15 downto 8);
       cart_addr      <= mem_bus_Adr(27 downto 0);
       if (mem_bus_Adr(27 downto 24) = x"E" or mem_bus_Adr(27 downto 24) = x"F") then
          cart_addr(1 downto 0) <= mem_bus_Adr(1 downto 0) or bus_lowbits;

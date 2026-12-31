@@ -184,6 +184,10 @@ set gamepak_period [get_clock_info -period $clk_sys_clock]
 set gamepak_output_max [expr {2 * $gamepak_period}]
 set_max_delay $gamepak_period -from $gamepak_data -to $clk_sys_clock
 set_min_delay 0.000 -from $gamepak_data -to $clk_sys_clock
+# The EverDrive sensor bridge samples the same pins on clk_74a, 36 cycles
+# after /RD falls. One cycle for pad to register is ample.
+set_max_delay [get_clock_info -period [get_clocks clk_74a]] -from $gamepak_data -to [get_clocks clk_74a]
+set_min_delay 0.000 -from $gamepak_data -to [get_clocks clk_74a]
 foreach driver [list $clk_sys_clock [get_clocks clk_74a]] {
     set_max_delay $gamepak_output_max -from $driver -to $gamepak_outputs
     set_min_delay 0.000 -from $driver -to $gamepak_outputs

@@ -16,6 +16,7 @@ entity gba_top is
       Softmap_SaveState_ADDR   : integer; -- count:  524288    -- 512 Kbyte Data for Savestate 
       Softmap_Rewind_ADDR      : integer; -- count:  524288*64 -- 64*512 Kbyte Data for Savestates
       is_simu                  : std_logic := '0';
+      link_enable              : std_logic := '1'; -- '0' leaves out the link cable
       enable_cheats            : boolean := true; -- omit hardware when the platform disables cheats
       turbosound               : std_logic  -- sound buffer to play sound in turbo mode without sound pitched up
    );
@@ -65,6 +66,7 @@ entity gba_top is
       cart_rnw              : out    std_logic := '0';
       cart_addr             : out    std_logic_vector(27 downto 0) := (others => '0');
       cart_writedata        : out    std_logic_vector(7 downto 0) := (others => '0');
+      cart_writedata_hi     : out    std_logic_vector(7 downto 0) := (others => '0');
       cart_done             : in     std_logic := '0';
       cart_readdata         : in     std_logic_vector(31 downto 0);
       cart_waitcnt          : out    std_logic_vector(15 downto 0);
@@ -540,6 +542,7 @@ begin
    IRP_Serial <= serial_irq_sync(2) xor serial_irq_sync(1);
 
    igba_serial : entity work.gba_serial
+   generic map (link_enable => link_enable)
    port map
    (
       clk1x           => clk1x,
@@ -848,6 +851,7 @@ begin
       cart_rnw             => cart_rnw,      
       cart_addr            => cart_addr,     
       cart_writedata       => cart_writedata,
+      cart_writedata_hi    => cart_writedata_hi,
       cart_done            => cart_done,     
       cart_readdata        => cart_readdata, 
       

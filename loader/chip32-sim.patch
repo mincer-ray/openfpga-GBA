@@ -1,0 +1,66 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 72e5f48..6dd39ec 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -18,3 +18,7 @@ serde = { version = "1.0.145", features = ["derive"] }
+ serde_json = "1.0.85"
+ tui = "0.19.0"
+ unicode-width = "0.1.10"
++
++[[bin]]
++name = "loader-test"
++path = "src/bin_loader_test.rs"
+diff --git a/src/bin_loader_test.rs b/src/bin_loader_test.rs
+new file mode 100644
+index 0000000..90127c8
+--- /dev/null
++++ b/src/bin_loader_test.rs
+@@ -0,0 +1,11 @@
++use chip32_sim::{apf::parse_json, cpu::{HaltState, CPU}};
++fn main() {
++    let a: Vec<String> = std::env::args().collect();
++    let mut c = CPU::load_file(&a[1], Some(parse_json(&a[2])), None).unwrap();
++    // RAM outside the program and the registers are not guaranteed to be zero
++    for x in 0x800..0x2000u16 { c.ram.write_byte(x, (x as u32 * 37 + 11) as u8); }
++    if std::env::var("DIRTY").is_ok() { for i in 1..16 { c.work_regs[i] = 0xDEAD0000 + i as u32; } }
++    for _ in 0..100000 { c.step(); if !matches!(c.halt, HaltState::Running) { break; } }
++    for l in &c.logs { println!("{l}"); }
++    println!("END {} core={:?} sp={}", match c.halt { HaltState::Success => "success", HaltState::Failure => "failure", _ => "running" }, c.active_bitstream, c.sp);
++}
+diff --git a/src/cpu.rs b/src/cpu.rs
+index 2d636cd..43328d0 100644
+--- a/src/cpu.rs
++++ b/src/cpu.rs
+@@ -881,11 +881,16 @@ impl CPU {
+                 // Unimplemented
+                 let reg_x = self.get_reg(reg_x_index);
+ 
+-                // Always indicate success
+-                self.zero = true;
++                if let FileLoadedState::Loaded { .. } = self.file_state.loaded {
++                    self.logs.push(format!("Sim: loadf with an open file"));
++                    return self.jump_to_error();
++                }
++                let exists = self.file_state.slots.iter().any(|s| s.id == reg_x && Path::new(&s.filename).is_file());
++                let broken = std::env::var("FAIL_SLOT").ok().and_then(|v| v.parse::<u32>().ok()) == Some(reg_x);
++                self.zero = exists && !broken && self.active_bitstream.is_some();
+ 
+                 self.logs
+-                    .push(format!("Sim: Loading file {reg_x:#X} into FPGA"));
++                    .push(format!("Sim: Loading file {reg_x} into FPGA {}", if self.zero { "ok" } else { "FAILED" }));
+ 
+                 self.set_instruction_string(
+                     "loadf",
+@@ -1183,10 +1188,9 @@ impl CPU {
+                 // Unimplemented
+                 let reg_x = self.get_reg(reg_x_index);
+ 
+-                // Always indicate success
+-                self.zero = true;
++                self.zero = self.file_state.slots.iter().any(|s| s.id == reg_x && Path::new(&s.filename).is_file());
+ 
+-                self.logs.push(format!("Sim: Queried slot {reg_x:#X}"));
++                self.logs.push(format!("Sim: Queried slot {reg_x}"));
+ 
+                 self.set_instruction_string(
+                     "queryslot",

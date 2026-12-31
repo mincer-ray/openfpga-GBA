@@ -56,6 +56,18 @@ entity memorymux_extern is
       slot_wdata           : out    std_logic_vector(7 downto 0);
       slot_done            : in     std_logic := '0';
       slot_rdata           : in     std_logic_vector(31 downto 0) := (others => '0');
+
+      -- EverDrive GBA PRO sensors for games loaded from SD, served by
+      -- edgba_bridge (clk6x). Unused in Play Cartridge mode.
+      cart_writedata_hi    : in     std_logic_vector(7 downto 0) := (others => '0');
+      sensor_gpio          : in     std_logic := '0'; -- GPIO port 0x80000C4..C8 goes to the cart
+      sensor_window        : in     std_logic := '0'; -- diagnostic ROM: 0x8000080..AF to the cart once armed
+      sensor_req           : out    std_logic := '0'; -- pulse, fields held until sensor_done
+      sensor_rnw           : out    std_logic;
+      sensor_addr          : out    std_logic_vector(7 downto 0);  -- ROM halfword index
+      sensor_wdata         : out    std_logic_vector(15 downto 0);
+      sensor_done          : in     std_logic := '0';
+      sensor_rdata         : in     std_logic_vector(15 downto 0) := (others => '0');
                                     
       sdram_Din            : out    std_logic_vector(31 downto 0) := (others => '0');
       sdram_Adr            : buffer std_logic_vector(26 downto 0) := (others => '0');
@@ -89,8 +101,8 @@ entity memorymux_extern is
       save_flash           : out    std_logic := '0';
       
       tilt                 : in     std_logic;
-      AnalogTiltX          : in     signed(7 downto 0);
-      AnalogTiltY          : in     signed(7 downto 0)
+      TiltX                : in     std_logic_vector(11 downto 0); -- cart sensor samples, clk6x
+      TiltY                : in     std_logic_vector(11 downto 0)
    );
 end entity;
 
@@ -109,6 +121,7 @@ architecture arch of memorymux_extern is
    (
       IDLE,
       WAIT_PHYSICAL,
+      WAIT_SENSOR,
       WAIT_SDRAM,
       READAFTERPAK,
       READ_GPIO,
@@ -141,6 +154,7 @@ architecture arch of memorymux_extern is
    signal cart_rnw_1             : std_logic := '0';
    signal cart_addr_1            : std_logic_vector(27 downto 0) := (others => '0');
    signal cart_writedata_1       : std_logic_vector(7 downto 0) := (others => '0');
+   signal cart_writedata_hi_1    : std_logic_vector(7 downto 0) := (others => '0');
    
    signal cart_readdata_6x       : std_logic_vector(31 downto 0) := (others => '0');
    signal eeprom_data_reply      : std_logic := '0';
@@ -265,6 +279,12 @@ architecture arch of memorymux_extern is
    -- tilt
    signal tilt_x : unsigned(11 downto 0);
    signal tilt_y : unsigned(11 downto 0);
+
+   -- The diagnostic window opens after a 0x4544 write to 0x80000AE, so the
+   -- BIOS header check still reads the ROM image.
+   signal sensor_window_1 : std_logic := '0';
+   signal window_armed    : std_logic := '0';
+   signal save_readable   : std_logic := '0';
    
    -- savestate
    signal SAVESTATE_EEPROM  : std_logic_vector(31 downto 0);
@@ -339,6 +359,12 @@ begin
    slot_32    <= cart_32_1;
    slot_wdata <= cart_writedata_1;
 
+   sensor_addr  <= cart_addr_1(8 downto 1);
+   sensor_rnw   <= cart_rnw_1;
+   -- The GPIO port is four bits wide.
+   sensor_wdata <= x"000" & cart_writedata_1(3 downto 0) when cart_gpio_1 = '1' else
+                   cart_writedata_hi_1 & cart_writedata_1;
+
    cache_index16 <= to_integer(unsigned(cart_addr(3 downto 1)));
    cache_index32 <= to_integer(unsigned(cart_addr(3 downto 1)) + 1);
    cart_step <= 4 when cart_32_1 = '1' else 2;
@@ -376,6 +402,9 @@ begin
       if rising_edge(clk1x) then
          save_touched_1x_meta <= save_touched_half;
          save_touched_1x      <= save_touched_1x_meta;
+         -- The tilt registers share the save area and answer without a save
+         -- file. Decided here, off the critical path of the read decode.
+         save_readable        <= SaveDataLoaded or tilt;
       
          cart_ena_1  <= '0';
          cart_done   <= '0';
@@ -412,6 +441,13 @@ begin
                      cart_rnw_1       <= cart_rnw;      
                      cart_32_1        <= cart_32;      
                      cart_writedata_1 <= cart_writedata;                  
+                     cart_writedata_hi_1 <= cart_writedata_hi;
+                     if cart_addr(27 downto 8) = x"80000" and
+                        (cart_addr(7 downto 5) = "100" or cart_addr(7 downto 4) = x"A") then
+                        sensor_window_1 <= '1';
+                     else
+                        sensor_window_1 <= '0';
+                     end if;
                      slot_selected_1  <= slot_selected;
                      if slot_selected = '1' then
                         state1X    <= WAITDATA;
@@ -420,11 +456,11 @@ begin
                      -- Flash ID commands do not dirty save data, but their
                      -- autoselect response must still reach the Flash engine.
                      elsif (cart_rnw = '1' and (cart_addr(27 downto 24) = x"E" or cart_addr(27 downto 24) = x"F") and
-                         (SramFlashEnable = '0' or (SaveDataLoaded = '0' and save_touched_1x = '0' and flashReadState = FLASH_READ_ARRAY))) then
+                         (SramFlashEnable = '0' or (save_readable = '0' and save_touched_1x = '0' and flashReadState = FLASH_READ_ARRAY))) then
                         local_done_pending     <= '1';
                         local_readdata_pending <= (others => '1');
                      elsif (cart_rnw = '1' and (cart_addr(27 downto 24) = x"E" or cart_addr(27 downto 24) = x"F") and
-                            SramFlashEnable = '1' and tilt = '0' and flashReadState = FLASH_READ_ARRAY and save_cache_hit = '1') then
+                            SramFlashEnable = '1' and flashReadState = FLASH_READ_ARRAY and save_cache_hit = '1') then
                         cart_done <= '1';
                         cart_readdata <= save_cache_data(save_cache_index_1x) &
                                          save_cache_data(save_cache_index_1x) &
@@ -528,6 +564,7 @@ begin
          save_flash      <= '0';
          save_fill_pending <= '0';
          slot_req        <= '0';
+         sensor_req      <= '0';
       
          -- Retain the effective state even immediately after a fill.
          -- Cancellation, completion and reset still have their usual priority.
@@ -558,13 +595,16 @@ begin
          end if;
 
          -- tilt
-         tilt_x <= to_unsigned(16#3A0# + to_integer(AnalogTiltX), 12);
-         tilt_y <= to_unsigned(16#3A0# + to_integer(AnalogTiltY), 12);
+         tilt_x <= unsigned(TiltX);
+         tilt_y <= unsigned(TiltY);
       
          -- EEPROMWRITE cannot consume the DMA count until the service
          -- cycle after launch. Keep the decoder and reset fanout local.
          reset_service <= reset;
          dma_eepromcount_sys <= dma_eepromcount;
+         if (reset_service = '1' or sensor_window = '0') then
+            window_armed <= '0';
+         end if;
          if (reset_service = '1') then
             eeprom_data_reply <= '0';
             eepromBuffer      <= SAVESTATE_EEPROM(7 downto 0);
@@ -592,7 +632,7 @@ begin
             main_cache_state        <= CACHE_IDLE;
             save_cache_tag    <= (others => '0');
             for i in 0 to 15 loop
-               if state_restore = '1' or save_touched_6x = '1' then save_cache_valid(i) <= '0';
+               if state_restore = '1' or save_touched_6x = '1' or tilt = '1' then save_cache_valid(i) <= '0';
                else save_cache_valid(i) <= save_boot_cache_valid(i); end if;
                save_cache_data(i)  <= save_boot_cache_data(i * 8 + 7 downto i * 8);
             end loop;
@@ -687,6 +727,13 @@ begin
                         cache_valid <= (others => '0');
                         slot_req    <= '1';
                         state       <= WAIT_PHYSICAL;
+                     -- Never cached: only a read of 0x8000070..7F could
+                     -- prefetch into the window, and the cache is dropped here.
+                     elsif window_armed = '1' and sensor_window_1 = '1' then
+                        cacheEnable <= '0';
+                        cache_valid <= (others => '0');
+                        sensor_req  <= '1';
+                        state       <= WAIT_SENSOR;
                      elsif (cart_rnw_1 = '1') then  -- read
                      
                         cacheEnable <= '0';
@@ -699,6 +746,9 @@ begin
                            when x"8" | x"9" | x"A" | x"B" | x"C" | x"D" =>
                               if cart_eeprom_1 = '1' then
                                  state <= EEPROMREAD;
+                              elsif gpio_read_enabled = '1' and cart_gpio_1 = '1' and sensor_gpio = '1' then
+                                 state        <= WAIT_SENSOR;
+                                 sensor_req   <= '1';
                               elsif gpio_read_enabled = '1' and cart_gpio_1 = '1' then
                                  state        <= READ_GPIO;
                                  GPIO_readEna <= '1';
@@ -735,6 +785,18 @@ begin
                               if (cart_gpio_1 = '1') then
                                  GPIO_writeEna <= '1';
                                  GPIO_addr     <= std_logic_vector(unsigned(cart_addr_1(2 downto 1)) - 2);
+                                 -- The local port keeps the direction and
+                                 -- read-enable state. The cart gets the write too.
+                                 if sensor_gpio = '1' then
+                                    sensor_req <= '1';
+                                    state      <= WAIT_SENSOR;
+                                 end if;
+                              end if;
+                              if sensor_window = '1' and sensor_window_1 = '1' and cart_addr_1(3 downto 0) = x"E" and
+                                 cart_addr_1(5) = '1' and cart_writedata_hi_1 = x"45" and cart_writedata_1 = x"44" then
+                                 window_armed <= '1';
+                                 cacheEnable  <= '0';
+                                 cache_valid  <= (others => '0');
                               end if;
                            
                            when x"D" => 
@@ -764,6 +826,16 @@ begin
                      -- The usual WAITDATA swap places a single halfword
                      -- from bits 15:0 into the addressed lane.
                      cart_readdata_6x <= slot_rdata;
+                     state <= IDLE;
+                  end if;
+
+               when WAIT_SENSOR =>
+                  if sensor_done = '1' then
+                     if cart_gpio_1 = '1' then
+                        cart_readdata_6x <= x"0000000" & sensor_rdata(3 downto 0);
+                     else
+                        cart_readdata_6x <= x"0000" & sensor_rdata;
+                     end if;
                      state <= IDLE;
                   end if;
 
@@ -965,7 +1037,9 @@ begin
                   end if;
                
                when FLASHSRAMWRITEDECIDE1 =>
-                  if (SramFlashEnable = '0') then
+                  -- Tilt games save to EEPROM. Their writes here are the
+                  -- sensor latch and must not reach the save file.
+                  if (SramFlashEnable = '0' or tilt = '1') then
                      state           <= IDLE;
                   else
                      state           <= FLASHSRAMWRITEDECIDE2;

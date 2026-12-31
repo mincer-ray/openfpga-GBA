@@ -22,6 +22,8 @@ module cart_quirks (
     output reg         gpio_quirk,      // Enable GPIO (RTC, solar, gyro) → specialmodule
     output reg         rtc_quirk,       // Game specifically uses an RTC
     output reg         tilt_quirk,      // Enable tilt sensor
+    output reg         gyro_quirk,      // Game reads a gyro on the GPIO port
+    output reg         sensor_diag,     // EverDrive sensor diagnostic ROM (XEDT)
     output reg         solar_quirk,     // Game has solar sensor
     output reg         memory_remap,    // Memory mirroring quirk
     output reg         sprite_quirk     // Max sprite pixels per line
@@ -34,6 +36,8 @@ module cart_quirks (
             gpio_quirk    <= 1'b0;
             rtc_quirk     <= 1'b0;
             tilt_quirk    <= 1'b0;
+            gyro_quirk    <= 1'b0;
+            sensor_diag   <= 1'b0;
             solar_quirk   <= 1'b0;
             memory_remap  <= 1'b0;
             sprite_quirk  <= 1'b0;
@@ -55,7 +59,8 @@ module cart_quirks (
             if (cart_id[31:8] == "BPE") begin gpio_quirk <= 1; rtc_quirk <= 1; end // RTC
             if (cart_id[31:8] == "AXV") begin gpio_quirk <= 1; rtc_quirk <= 1; end // RTC
             if (cart_id[31:8] == "AXP") begin gpio_quirk <= 1; rtc_quirk <= 1; end // RTC
-            if (cart_id[31:8] == "RZW") gpio_quirk <= 1; // gyro
+            if (cart_id[31:8] == "RZW") begin gpio_quirk <= 1; gyro_quirk <= 1; end // gyro
+            if (cart_id == "XEDT") begin gpio_quirk <= 1; sensor_diag <= 1; end // sensor diagnostic ROM
             if (cart_id[31:8] == "BKA") begin gpio_quirk <= 1; rtc_quirk <= 1; end // RTC
             if (cart_id[31:8] == "BR4") begin gpio_quirk <= 1; rtc_quirk <= 1; end // RTC
             if (cart_id[31:8] == "V49") gpio_quirk <= 1; // rumble
