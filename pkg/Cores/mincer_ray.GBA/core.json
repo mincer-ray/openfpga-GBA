@@ -23,13 +23,19 @@
       "hardware": {
         "link_port": true,
         "cartridge_adapter": "0x41010000"
-      }
+      },
+      "chip32_vm": "loader.bin"
     },
     "cores": [
       {
         "name": "default",
         "id": 0,
         "filename": "bitstream.rbf_r"
+      },
+      {
+        "name": "sensor",
+        "id": 1,
+        "filename": "sensor.rbf_r"
       }
     ]
   }

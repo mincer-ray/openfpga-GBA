@@ -232,6 +232,8 @@ assign bridge_endian_little = 0;
 
 // ---- Rumble driver (cart slot: DS Rumble Pak or GPIO rumble cart) ----
 wire cart_selected, cart_powered;
+// EverDrive sensor bridge: wants the slot / owns the slot (see below)
+wire edb_want, edb_own;
 // Pin map:
 //   bank3[7:0] = AD[7:0]
 //   bank2[7:0] = AD[15:8]
@@ -289,7 +291,7 @@ localparam [15:0] GPIO_DIR_ADDR  = 16'h0063;  // 80000C6h / 2
 reg [19:0] rumble_refresh = 20'd0;   // 2^20 clk = 14.1 ms
 reg        refresh_due    = 1'b1;    // set up the cart once after config
 reg        wr_busy        = 1'b0;
-wire rumble_enabled = (reset_n || wr_busy) && !cart_selected && cart_powered;
+wire rumble_enabled = (reset_n || wr_busy) && !cart_selected && cart_powered && !edb_own;
 reg        wr_data_phase  = 1'b0;    // 0 = direction write, 1 = data write
 reg [6:0]  wr_cnt         = 7'd0;
 reg        sent_motor     = 1'b0;
@@ -311,7 +313,7 @@ always @(posedge clk_74a) begin
         wr_busy <= 0;
         refresh_due <= 1;
     end else if (!wr_busy) begin
-        if (refresh_due || sent_ad1 != rumble_ad1 || sent_motor != cart_rumble_74) begin
+        if (!edb_want && (refresh_due || sent_ad1 != rumble_ad1 || sent_motor != cart_rumble_74)) begin
             refresh_due   <= 1'b0;
             sent_ad1      <= rumble_ad1;
             sent_motor    <= cart_rumble_74;
@@ -350,25 +352,43 @@ wire slot_ad_oe, slot_high_oe, slot_cs_n, slot_cs2_n, slot_rd_n, slot_wr_n;
 // Reset Enter stops new requests. Keep ownership through the strobe and
 // data hold of a live transaction even if the guest has already stopped.
 wire slot_enabled = slot_requested || (slot_loaded && (slot_ad_oe || slot_high_oe));
-wire [15:0] pin_ad = rumble_enabled ? rumble_ad : slot_ad;
-wire pin_ad_oe = rumble_enabled || (slot_enabled && slot_ad_oe);
-wire pin_high_oe = rumble_enabled || (slot_enabled && slot_high_oe);
+// The EverDrive sensor bridge (edgba_bridge.sv) takes the slot from the
+// rumble driver while an SD tilt/gyro game runs. It never runs in Play
+// Cartridge mode, where the sequencer already reaches a real sensor cart.
+wire [15:0] edb_ad_out;
+wire [7:0]  edb_ahi_out;
+wire        edb_ad_oe, edb_ahi_oe;
+wire        edb_cs_n, edb_rd_n, edb_wr_n, edb_cs2_n, edb_phi;
+wire [15:0] pin_ad = edb_own ? edb_ad_out : rumble_enabled ? rumble_ad : slot_ad;
+wire [7:0] pin_high = edb_own ? edb_ahi_out : rumble_enabled ? 8'h00 : slot_high;
+wire pin_ad_oe = edb_own ? edb_ad_oe : rumble_enabled || (slot_enabled && slot_ad_oe);
+wire pin_high_oe = edb_own ? edb_ahi_oe : rumble_enabled || (slot_enabled && slot_high_oe);
 assign cart_tran_bank3     = pin_ad_oe ? pin_ad[7:0] : 8'hzz;
 assign cart_tran_bank3_dir = pin_ad_oe;
 assign cart_tran_bank2     = pin_ad_oe ? pin_ad[15:8] : 8'hzz;
 assign cart_tran_bank2_dir = pin_ad_oe;
-assign cart_tran_bank1     = pin_high_oe ? (rumble_enabled ? 8'h00 : slot_high) : 8'hzz;
+assign cart_tran_bank1     = pin_high_oe ? pin_high : 8'hzz;
 assign cart_tran_bank1_dir = pin_high_oe;
-assign cart_tran_bank0     = rumble_enabled ? {1'b0, rumble_wr_n, 1'b1, rumble_cs_n} :
+assign cart_tran_bank0     = edb_own ? {edb_phi, edb_wr_n, edb_rd_n, edb_cs_n} :
+                             rumble_enabled ? {1'b0, rumble_wr_n, 1'b1, rumble_cs_n} :
                              slot_enabled ? {1'b0, slot_wr_n, slot_rd_n, slot_cs_n} : 4'hf;
 assign cart_tran_bank0_dir = 1'b1;
-assign cart_tran_pin30 = slot_enabled && slot_cs2_n;
-assign cart_tran_pin30_dir = slot_enabled ? 1'b1 : 1'bz;
-assign cart_pin30_pwroff_reset = slot_enabled;
+assign cart_tran_pin30 = edb_own ? edb_cs2_n : slot_enabled && slot_cs2_n;
+assign cart_tran_pin30_dir = (slot_enabled || edb_own) ? 1'b1 : 1'bz;
+assign cart_pin30_pwroff_reset = slot_enabled || edb_own;
 assign cart_tran_pin31 = 1'bz;
 assign cart_tran_pin31_dir = 1'b0;
 
 // ---- Link Cable ----
+// The sensor build leaves it out: Yoshi and WarioWare have no link support,
+// Koro Koro only loses multiplayer.
+`ifdef GBA_SENSOR
+localparam logic GBA_LINK_ENABLE = 1'b0;
+localparam logic GBA_SENSOR_BUILD = 1'b1;
+`else
+localparam logic GBA_LINK_ENABLE = 1'b1;
+localparam logic GBA_SENSOR_BUILD = 1'b0;
+`endif
 // gba_serial owns the mode mux and supplies one value/OE pair per physical
 // pin. Keep the FPGA pad and Pocket level-translator direction in lockstep.
 // Feeding every pad back also permits GPIO readback and driven-pin feedback.
@@ -858,6 +878,9 @@ wire        quirk_sram;
 wire        quirk_gpio;       // → specialmodule
 wire        quirk_rtc;
 wire        quirk_memory_remap; // → memory_remap
+wire        quirk_tilt;       // → tilt_enable, sensor bridge tilt mode
+wire        quirk_gyro;       // → sensor bridge gyro mode (GPIO forwarding)
+wire        quirk_sdiag;      // → sensor diagnostic ROM (bridge registers)
 
 cart_quirks quirks (
     .clk           ( clk_sys ),
@@ -866,7 +889,9 @@ cart_quirks quirks (
     .sram_quirk    ( quirk_sram ),
     .gpio_quirk    ( quirk_gpio ),
     .rtc_quirk     ( quirk_rtc ),
-    .tilt_quirk    (),
+    .tilt_quirk    ( quirk_tilt ),
+    .gyro_quirk    ( quirk_gyro ),
+    .sensor_diag   ( quirk_sdiag ),
     .solar_quirk   (),
     .memory_remap  ( quirk_memory_remap ),
     .sprite_quirk  ()
@@ -876,14 +901,33 @@ wire        det_flash_1m_1x;
 wire        quirk_sram_1x;
 wire        quirk_gpio_1x;
 wire        quirk_memory_remap_1x;
+wire        quirk_tilt_1x;
 wire [24:0] max_rom_addr_1x;
 
 synch_3 flash_1m_to_1x(det_flash_1m, det_flash_1m_1x, clk_gba_exec);
 synch_3 quirk_sram_to_1x(quirk_sram, quirk_sram_1x, clk_gba_exec);
 synch_3 quirk_gpio_to_1x(quirk_gpio, quirk_gpio_1x, clk_gba_exec);
+synch_3 quirk_tilt_to_1x(quirk_tilt, quirk_tilt_1x, clk_gba_exec);
 synch_3 quirk_remap_to_1x(quirk_memory_remap, quirk_memory_remap_1x, clk_gba_exec);
 synch_3 #(.WIDTH(25)) max_rom_to_1x(max_rom_addr, max_rom_addr_1x, clk_gba_exec);
 
+`ifdef GBA_SENSOR
+// Sensor build without the cartridge RTC, to make room for edgba_bridge.
+// None of the sensor games has a clock. RTC games see a dead battery and
+// slot 11 stays empty.
+localparam logic GBA_RTC_ENABLE = 1'b0;
+wire        rtc_load_reset_n = pll_core_locked && !new_dataslot_load_start;
+wire        rtc_save_loaded = 1'b1;
+wire        rtc_sidecar_valid = 1'b0, rtc_legacy_valid = 1'b0;
+wire [31:0] rtc_timestamp_out;
+wire [41:0] rtc_savedtime_out;
+wire [73:0] rtc_loaded_1x = 74'd0;
+wire        rtc_save_loaded_1x = 1'b0;
+wire [31:0] rtc_epoch_1x = 32'd0;
+wire        rtc_new_1x = 1'b0;
+assign      rtc_unload_word = 16'd0;
+`else
+localparam logic GBA_RTC_ENABLE = 1'b1;
 // ---- RTC Clock Domain Crossing ----
 // Pocket OS sends RTC via bridge command 0x0090 (clk_74a domain).
 // CDC epoch seconds to the 6x service domain.
@@ -1013,6 +1057,7 @@ sync_fifo #(.WIDTH(32)) rtc_epoch_to_1x (
     .write_en(rtc_new_s), .data(rtc_epoch_s),
     .data_s(rtc_epoch_1x), .write_en_s(rtc_new_1x)
 );
+`endif
 
 // ---- Boot status crossing into the GBA clock domain ----
 wire dataslot_allcomplete_1x;
@@ -1322,7 +1367,7 @@ synch_3 save_size_sync (
 reg rtc_id_valid, rtc_identified;
 always @(posedge clk_sys) begin
     rtc_id_valid <= rtc_load_reset_n && det_cart_id_valid;
-    rtc_identified <= rtc_load_reset_n && ((rtc_id_valid && quirk_rtc) ||
+    rtc_identified <= GBA_RTC_ENABLE && rtc_load_reset_n && ((rtc_id_valid && quirk_rtc) ||
                       (rtc_save_loaded && (rtc_sidecar_valid || rtc_legacy_valid)));
 end
 wire rtc_identified_74a, rtc_inuse_1x, rtc_inuse_74a;
@@ -1366,6 +1411,7 @@ reg [1:0] ff_mode = 0;    // 0 = Hold, 1 = Toggle, 2 = Disabled
 reg ff_audio = 0;         // Play the accelerated stereo mix during fast-forward
 reg [1:0] turbo_mode = 0; // 0 = Disabled, 1 = Turbo A, 2 = Turbo B
 reg [2:0] color_mode = 0; // 0 = Off, 1 = GBA 2.2, 2 = GBA 1.6, 3 = NDS 1.6, 4 = VBA 1.4
+reg sensor_cart = 1'b1;   // 0 = Off, 1 = EverDrive GBA PRO sensors for SD tilt/gyro games
 
 reg [13:0] reset_counter = 0;
 wire       core_reset = (reset_counter != 0);
@@ -1381,6 +1427,7 @@ always @(posedge clk_74a) begin
         32'h88: turbo_mode     <= bridge_wr_data[1:0];
         32'h90: color_mode <= (bridge_wr_data <= 32'd4) ? bridge_wr_data[2:0] : 3'd0;
         32'h94: ff_audio       <= bridge_wr_data[0];
+        32'h98: sensor_cart    <= bridge_wr_data[0];
         default: ;
         endcase
     end
@@ -1400,6 +1447,118 @@ synch_3 #(.WIDTH(2)) turbo_mode_sync(turbo_mode, turbo_mode_s, clk_gba_exec);
 
 wire [2:0] color_mode_s;
 synch_3 #(.WIDTH(3)) color_mode_sync(color_mode, color_mode_s, clk_gba_exec);
+
+// ---- EverDrive GBA PRO sensor bridge (clk_74a domain) ----
+// For games loaded from SD: tilt games (KYG, KHP) get the cart's tilt
+// registers polled into tilt_x/y, the gyro game (RZW) gets its GPIO port
+// forwarded to the cart, and the diagnostic ROM (XEDT) drives the bridge by
+// hand. APF settles the slot owner before Reset Exit, so wait for that.
+`ifdef GBA_SENSOR
+wire [2:0] edb_quirk_74;
+synch_3 #(.WIDTH(3)) edb_quirk_sync({quirk_sdiag, quirk_gyro, quirk_tilt}, edb_quirk_74, clk_74a);
+
+// Let a rumble write finish before taking the slot. After giving up (no cart
+// answered) the bridge stays enabled, but hands the slot back so a DS Rumble
+// Pak still works for WarioWare.
+wire edb_gave_up;
+wire edb_allowed = sensor_cart && (|edb_quirk_74) && reset_n && !cart_selected && cart_powered;
+reg  edb_enable = 1'b0;
+always @(posedge clk_74a) edb_enable <= edb_allowed && (edb_enable || !wr_busy);
+assign edb_want = edb_allowed && !edb_gave_up;
+assign edb_own  = edb_enable && !edb_gave_up;
+
+wire        edb_req_s, edb_rnw_s, edb_done_s;
+wire  [7:0] edb_addr_s;
+wire [15:0] edb_wdata_s, edb_rdata_s;
+wire        edb_host_req, edb_host_rnw, edb_host_ack;
+wire  [7:0] edb_host_addr;
+wire [15:0] edb_host_wdata, edb_host_rdata;
+wire        edb_gpio_fwd, edb_tilt_valid, edb_tilt_update;
+wire [11:0] edb_tilt_x, edb_tilt_y;
+
+edgba_host_cdc edb_host_cdc (
+    .clk_sys    ( clk_sys ),
+    .sys_req    ( edb_req_s ),
+    .sys_rnw    ( edb_rnw_s ),
+    .sys_addr   ( edb_addr_s ),
+    .sys_wdata  ( edb_wdata_s ),
+    .sys_done   ( edb_done_s ),
+    .sys_rdata  ( edb_rdata_s ),
+    .clk_br     ( clk_74a ),
+    .host_req   ( edb_host_req ),
+    .host_rnw   ( edb_host_rnw ),
+    .host_addr  ( edb_host_addr ),
+    .host_wdata ( edb_host_wdata ),
+    .host_ack   ( edb_host_ack ),
+    .host_rdata ( edb_host_rdata )
+);
+
+edgba_bridge edb (
+    .clk         ( clk_74a ),
+    .enable      ( edb_enable ),
+    .auto_setup  ( ~edb_quirk_74[2] ),
+    .cfg_tilt    ( edb_quirk_74[0] ),
+    .cfg_gyro    ( edb_quirk_74[1] ),
+    .diag        ( edb_quirk_74[2] ),
+    .host_req    ( edb_host_req ),
+    .host_rnw    ( edb_host_rnw ),
+    .host_addr   ( edb_host_addr ),
+    .host_wdata  ( edb_host_wdata ),
+    .host_ack    ( edb_host_ack ),
+    .host_rdata  ( edb_host_rdata ),
+    .ready       (),
+    .gave_up     ( edb_gave_up ),
+    .gpio_fwd    ( edb_gpio_fwd ),
+    .tilt_x      ( edb_tilt_x ),
+    .tilt_y      ( edb_tilt_y ),
+    .tilt_valid  ( edb_tilt_valid ),
+    .tilt_update ( edb_tilt_update ),
+    .ad_out      ( edb_ad_out ),
+    .ad_oe       ( edb_ad_oe ),
+    .ad_in       ( {cart_tran_bank2, cart_tran_bank3} ),
+    .ahi_out     ( edb_ahi_out ),
+    .ahi_oe      ( edb_ahi_oe ),
+    .ahi_in      ( cart_tran_bank1 ),
+    .cs_n        ( edb_cs_n ),
+    .rd_n        ( edb_rd_n ),
+    .wr_n        ( edb_wr_n ),
+    .cs2_n       ( edb_cs2_n ),
+    .phi         ( edb_phi )
+);
+
+wire edb_gpio_fwd_s;
+synch_3 edb_gpio_fwd_sync(edb_gpio_fwd, edb_gpio_fwd_s, clk_sys);
+// The diagnostic registers answer even when the bridge is off, so the ROM
+// can report it. Never in Play Cartridge mode.
+wire edb_window_s = quirk_sdiag && !cart_mode;
+
+wire        edb_tilt_valid_s;
+wire [11:0] edb_tilt_x_s, edb_tilt_y_s;
+edgba_tilt_cdc edb_tilt_cdc (
+    .clk_br  ( clk_74a ),
+    .update  ( edb_tilt_update ),
+    .valid   ( edb_tilt_valid ),
+    .x       ( edb_tilt_x ),
+    .y       ( edb_tilt_y ),
+    .clk_dst ( clk_sys ),
+    .valid_s ( edb_tilt_valid_s ),
+    .x_s     ( edb_tilt_x_s ),
+    .y_s     ( edb_tilt_y_s )
+);
+`else
+// Full build: no bridge, the slot is only used by Play Cartridge and rumble.
+assign edb_want = 1'b0;
+assign edb_own  = 1'b0;
+assign {edb_ad_out, edb_ahi_out, edb_ad_oe, edb_ahi_oe} = 26'd0;
+assign {edb_cs_n, edb_rd_n, edb_wr_n, edb_cs2_n, edb_phi} = 5'b11110;
+wire        edb_req_s, edb_rnw_s;
+wire  [7:0] edb_addr_s;
+wire [15:0] edb_wdata_s;
+wire        edb_done_s = 1'b0;
+wire [15:0] edb_rdata_s = 16'd0;
+wire        edb_gpio_fwd_s = 1'b0, edb_window_s = 1'b0, edb_tilt_valid_s = 1'b0;
+wire [11:0] edb_tilt_x_s = 12'h3A0, edb_tilt_y_s = 12'h3A0;
+`endif
 
 // ============================================================
 // Section 4: Video Output — framebuffer + raster scan
@@ -1642,6 +1801,8 @@ gba_pocket_split #(
     .Softmap_GBA_Gamerom_ADDR ( 524288 ),
     .Softmap_GBA_FLASH_ADDR   ( 0 ),
     .Softmap_GBA_EEPROM_ADDR  ( 0 ),
+    .rtc_enable               ( GBA_RTC_ENABLE ),
+    .link_enable              ( GBA_LINK_ENABLE ),
     .turbosound               ( 1'b1 )
 ) gba (
     .clk1x                ( clk_gba_exec ),
@@ -1677,6 +1838,17 @@ gba_pocket_split #(
     .slot_dma3            ( slot_dma3 ),
     .slot_done            ( slot_done ),
     .slot_rdata           ( slot_rdata ),
+    .sensor_gpio          ( edb_gpio_fwd_s ),
+    .sensor_window        ( edb_window_s ),
+    .sensor_req           ( edb_req_s ),
+    .sensor_rnw           ( edb_rnw_s ),
+    .sensor_addr          ( edb_addr_s ),
+    .sensor_wdata         ( edb_wdata_s ),
+    .sensor_done          ( edb_done_s ),
+    .sensor_rdata         ( edb_rdata_s ),
+    .tilt_enable          ( quirk_tilt_1x & GBA_SENSOR_BUILD ),
+    .tilt_x               ( edb_tilt_valid_s ? edb_tilt_x_s : 12'h3A0 ),
+    .tilt_y               ( edb_tilt_valid_s ? edb_tilt_y_s : 12'h3A0 ),
     .memory_remap         ( quirk_memory_remap_1x ),
     .specialmodule        ( quirk_gpio_1x ),
     .shade_mode           ( color_mode_s ),

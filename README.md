@@ -28,6 +28,17 @@ Fast forward is locked at 2x max speed. You can toggle fast forward button behav
 
 The core automatically detects RTC and Rumble on any game including romhacks.
 
+## Motion sensors (EverDrive GBA PRO)
+
+Tilt and gyro games loaded from SD can use the motion sensors of an EverDrive GBA PRO in the cartridge slot:
+
+- Yoshi's Universal Gravitation / Topsy-Turvy and Koro Koro Puzzle (tilt)
+- WarioWare: Twisted! (gyro)
+
+Copy `pocketsensor.gba` from [PocketSensor](https://github.com/GrouchoGlasses42/PocketSensor) to the root of the EverDrive's microSD card, keep "Sensor Cart (EverDrive)" on in the core menu and load the game from SD, not with Play Cartridge.
+
+These games run on a second bitstream without RTC and link cable, because everything together does not fit in the FPGA. None of them has a clock. Koro Koro Puzzle loses its multiplayer. A small loader (`loader/`) picks the bitstream by game code, so every other game runs on the full core.
+
 ## Color Correction
 
 ![The same Golden Sun scene with color correction off and with each of the four presets](assets/color-correction.gif)

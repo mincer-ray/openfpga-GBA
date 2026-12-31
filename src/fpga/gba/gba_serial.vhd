@@ -6,6 +6,13 @@ use work.pProc_bus_gba.all;
 use work.pReg_gba_serial.all;
 
 entity gba_serial is
+   generic
+   (
+      -- '0' leaves out the link cable: the connector is released and games see
+      -- a console with nothing plugged in. Registers and internally clocked
+      -- Normal transfers keep working.
+      link_enable       : std_logic := '1'
+   );
    port
    (
       clk1x             : in    std_logic;
@@ -245,6 +252,9 @@ architecture arch of gba_serial is
 
    signal gpio_pin_readback : std_logic_vector(3 downto 0);
    signal physical_reset : std_logic;
+   signal unplugged      : std_logic;
+   signal joy_reset      : std_logic;
+   signal so_pin, si_pin, sd_pin, sc_pin : std_logic;
    -- 2^22 native ticks are 250 ms. A valid physical-mode action reloads this
    -- guard so host-controlled fast-forward cannot race an accessory timeout.
    signal link_guard_counter : unsigned(21 downto 0) := (others => '0');
@@ -269,6 +279,14 @@ architecture arch of gba_serial is
    signal JOYSTAT_READBACK_1x : std_logic_vector(15 downto 0) := (others => '0');
 
 begin
+   unplugged <= not link_enable;
+   joy_reset <= physical_reset or unplugged;
+   -- An open connector reads high through the board pull-ups.
+   so_pin <= serial_so_in or unplugged;
+   si_pin <= serial_si_in or unplugged;
+   sd_pin <= serial_sd_in or unplugged;
+   sc_pin <= serial_sc_in or unplugged;
+
    process (clk100)
    begin
       if falling_edge(clk100) then
@@ -500,7 +518,8 @@ begin
    si_fall  <= '1' when si_sync(2) = '1' and si_sync(1) = '0' else '0';
 
    physical_reset <= '1' when gb_bus.rst = '1' or serial_abort = '1' else '0';
-   serial_link_active <= '1' when normal_busy = '1' or multi_active = '1' or
+   serial_link_active <= '0' when unplugged = '1' else
+                         '1' when normal_busy = '1' or multi_active = '1' or
                                   multi_start_pending = '1' or link_guard_counter /= 0 else '0';
 
    normal_start <= '1' when SIOCNT_written = '1' and SIOCNT_bEna(0) = '1' and
@@ -542,7 +561,7 @@ begin
    port map
    (
       clk100          => clk100,
-      reset           => physical_reset,
+      reset           => joy_reset,
       enable          => joy_mode_enable,
       new_exact_cycle => new_exact_cycle,
       si_in           => si_sync(1),
@@ -562,7 +581,7 @@ begin
 
    -- The sole physical-pin driver. Reset/load release every translator before
    -- any mode engine can become visible at the connector.
-   process (serial_mode, physical_reset, normal_so_out, normal_so_oe,
+   process (serial_mode, physical_reset, unplugged, normal_so_out, normal_so_oe,
             normal_sc_out, normal_sc_oe, multi_so_state, multi_sd_out_r,
             multi_sd_drive_state, multi_sc_out_r, multi_sc_oe_r, REG_RCNT,
             joy_so_out, joy_so_oe, uart_sd_out)
@@ -576,7 +595,7 @@ begin
       serial_sc_out <= '0';
       serial_sc_oe  <= '0';
 
-      if physical_reset = '0' then
+      if physical_reset = '0' and unplugged = '0' then
          case serial_mode is
             when SERIAL_NORMAL_8 | SERIAL_NORMAL_32 =>
                serial_so_out <= normal_so_out;
@@ -629,9 +648,9 @@ begin
    process (clk100)
    begin
       if rising_edge(clk100) then
-         pin_raw(0) <= pin_raw(0)(0) & serial_si_in;
-         pin_raw(1) <= pin_raw(1)(0) & serial_sd_in;
-         pin_raw(2) <= pin_raw(2)(0) & serial_sc_in;
+         pin_raw(0) <= pin_raw(0)(0) & si_pin;
+         pin_raw(1) <= pin_raw(1)(0) & sd_pin;
+         pin_raw(2) <= pin_raw(2)(0) & sc_pin;
          for i in 0 to 2 loop
             if (pin_raw(i)(1) = pin_clean(i)) then
                pin_hold(i) <= 0;
@@ -656,7 +675,7 @@ begin
          end if;
 
          -- Synchronize external inputs
-         so_sync  <= so_sync(1 downto 0) & serial_so_in;
+         so_sync  <= so_sync(1 downto 0) & so_pin;
          -- SC is filtered in every mode (Normal slave counts its edges). SI
          -- and SD are filtered only in Multi: the 2 MHz Normal master samples
          -- SI one native tick after its rising SC edge, and the filter delay
@@ -666,8 +685,8 @@ begin
             sd_sync  <= sd_sync(1 downto 0) & pin_clean(1);
             si_sync  <= si_sync(1 downto 0) & pin_clean(0);
          else
-            sd_sync  <= sd_sync(1 downto 0) & serial_sd_in;
-            si_sync  <= si_sync(1 downto 0) & serial_si_in;
+            sd_sync  <= sd_sync(1 downto 0) & sd_pin;
+            si_sync  <= si_sync(1 downto 0) & si_pin;
          end if;
 
          if (multi_mode = '0') then
@@ -1329,6 +1348,34 @@ begin
             JOY_TRANS_READBACK     <= (others => '0');
             joy_read_rewritten     <= '0';
             link_guard_counter     <= (others => '0');
+         end if;
+
+         -- Without a peer no multiplayer frame can start. These never leave
+         -- their idle values, so synthesis drops the whole engine.
+         if (unplugged = '1') then
+            multi_phase             <= MULTI_PHASE_IDLE;
+            multi_is_parent         <= '0';
+            multi_role_valid        <= '0';
+            multi_role_sample_parent <= '0';
+            multi_role_stable       <= 0;
+            multi_id_valid          <= '0';
+            multi_si_seen_low       <= '0';
+            multi_rx_first          <= '0';
+            multi_error             <= '0';
+            multi_endcount          <= 0;
+            multi_cycles            <= (others => '0');
+            multi_bitcount          <= 0;
+            multi_sd_out_r          <= '1';
+            multi_tx_reg            <= (others => '1');
+            multi_rx_reg            <= (others => '1');
+            multi_slot              <= 0;
+            multi_sent              <= '0';
+            multi_local_id          <= "01";
+            REG_SIOMULTI23_READBACK <= (others => '0');
+            JOY_RECV_READBACK       <= (others => '0');
+            joy_flags               <= (others => '0');
+            joy_rx_pending          <= '0';
+            link_guard_counter      <= (others => '0');
          end if;
       end if;
    end process;

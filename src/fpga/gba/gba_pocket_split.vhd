@@ -12,6 +12,8 @@ entity gba_pocket_split is
       Softmap_GBA_FLASH_ADDR   : integer := 0;
       Softmap_GBA_EEPROM_ADDR  : integer := 0;
       is_simu                  : std_logic := '0';
+      rtc_enable               : std_logic := '1'; -- '0' leaves out the cartridge RTC
+      link_enable              : std_logic := '1'; -- '0' leaves out the link cable
       turbosound               : std_logic := '1'
    );
    port
@@ -54,6 +56,20 @@ entity gba_pocket_split is
       slot_done             : in  std_logic := '0';
       slot_rdata            : in  std_logic_vector(31 downto 0) := (others => '0');
       slot_dma3             : out std_logic;
+
+      -- EverDrive GBA PRO sensors for games loaded from SD (edgba_bridge).
+      -- Service clock, except tilt_enable, which is static while a game runs.
+      sensor_gpio           : in  std_logic := '0';
+      sensor_window         : in  std_logic := '0';
+      sensor_req            : out std_logic;
+      sensor_rnw            : out std_logic;
+      sensor_addr           : out std_logic_vector(7 downto 0);
+      sensor_wdata          : out std_logic_vector(15 downto 0);
+      sensor_done           : in  std_logic := '0';
+      sensor_rdata          : in  std_logic_vector(15 downto 0) := (others => '0');
+      tilt_enable           : in  std_logic := '0';
+      tilt_x                : in  std_logic_vector(11 downto 0) := x"3A0";
+      tilt_y                : in  std_logic_vector(11 downto 0) := x"3A0";
 
       state_save            : in std_logic := '0';
       state_load            : in std_logic := '0';
@@ -167,6 +183,7 @@ architecture rtl of gba_pocket_split is
    signal cart_rnw          : std_logic;
    signal cart_addr         : std_logic_vector(27 downto 0);
    signal cart_writedata    : std_logic_vector(7 downto 0);
+   signal cart_writedata_hi : std_logic_vector(7 downto 0);
    signal cart_done         : std_logic;
    signal cart_readdata     : std_logic_vector(31 downto 0);
    signal cart_waitcnt      : std_logic_vector(15 downto 0);
@@ -335,6 +352,7 @@ begin
       Softmap_SaveState_ADDR   => 0,
       Softmap_Rewind_ADDR      => 0,
       is_simu                  => is_simu,
+      link_enable              => link_enable,
       enable_cheats            => false,
       turbosound               => turbosound
    )
@@ -380,6 +398,7 @@ begin
       cart_rnw             => cart_rnw,
       cart_addr            => cart_addr,
       cart_writedata       => cart_writedata,
+      cart_writedata_hi    => cart_writedata_hi,
       cart_done            => cart_done,
       cart_readdata        => cart_readdata,
       cart_waitcnt         => cart_waitcnt,
@@ -514,6 +533,15 @@ begin
       slot_wdata           => guest_data,
       slot_done            => slot_done,
       slot_rdata           => slot_rdata,
+      cart_writedata_hi    => cart_writedata_hi,
+      sensor_gpio          => sensor_gpio,
+      sensor_window        => sensor_window,
+      sensor_req           => sensor_req,
+      sensor_rnw           => sensor_rnw,
+      sensor_addr          => sensor_addr,
+      sensor_wdata         => sensor_wdata,
+      sensor_done          => sensor_done,
+      sensor_rdata         => sensor_rdata,
       sdram_Din            => sdram_Din,
       sdram_Adr            => sdram_Adr,
       sdram_rnw            => sdram_rnw,
@@ -541,12 +569,13 @@ begin
       save_eeprom          => save_eeprom,
       save_sram            => save_sram,
       save_flash           => save_flash,
-      tilt                 => '0',
-      AnalogTiltX          => to_signed(0, 8),
-      AnalogTiltY          => to_signed(0, 8)
+      tilt                 => tilt_enable,
+      TiltX                => tilt_x,
+      TiltY                => tilt_y
    );
 
    igba_gpioRTCSolarGyro : entity work.gba_gpioRTCSolarGyro
+   generic map (rtc_enable => rtc_enable)
    port map
    (
       clk1x                => clk1x,

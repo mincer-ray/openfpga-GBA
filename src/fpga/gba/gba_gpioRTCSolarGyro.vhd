@@ -6,6 +6,10 @@ use work.pProc_bus_gba.all;
 use work.pReg_savestates.all;
 
 entity gba_gpioRTCSolarGyro is
+   generic
+   (
+      rtc_enable           : std_logic := '1'  -- '0': no RTC chip (GPIO port and rumble only)
+   );
    port 
    (
       clk1x                : in     std_logic; 
@@ -296,20 +300,20 @@ begin
                      
                         -- Some software sets direction after raising chip select.
                         -- GPIO3 may be driving the motor during the transfer.
-                        if (state = IDLE and retval(2 downto 0) = "001" and GPIO_Dout(2 downto 0) = "101") then
+                        if (rtc_enable = '1' and state = IDLE and retval(2 downto 0) = "001" and GPIO_Dout(2 downto 0) = "101") then
                         
                            state   <= COMMANDSTATE;
                            bits    <= (others => '0');
                            command <= (others => '0');
                            
-                        elsif (state /= IDLE and GPIO_Dout(2) = '0') then
+                        elsif (rtc_enable = '1' and state /= IDLE and GPIO_Dout(2) = '0') then
                            -- Discard a partial command or payload on CS release.
                            state   <= IDLE;
                            retval  <= GPIO_Dout;
                            saveRTC <= '0';
                            saveCTL <= '0';
 
-                        elsif (retval(0) = '0' and GPIO_Dout(0) = '1') then -- bit transfer
+                        elsif (rtc_enable = '1' and retval(0) = '0' and GPIO_Dout(0) = '1') then -- bit transfer
 
                            retval <= GPIO_Dout;
       
@@ -438,6 +442,19 @@ begin
       end if;
    end process;
    
+   gNoRTC : if rtc_enable = '0' generate
+      RTC_timestampOut <= (others => '0');
+      RTC_savedtimeOut <= (others => '0');
+      buf_tm_year <= (others => '0');
+      buf_tm_mon  <= (others => '0');
+      buf_tm_mday <= (others => '0');
+      buf_tm_wday <= (others => '0');
+      buf_tm_hour <= (others => '0');
+      buf_tm_min  <= (others => '0');
+      buf_tm_sec  <= (others => '0');
+   end generate;
+
+   gRTC : if rtc_enable = '1' generate
    RTC_timestampOut <= RTC_timestamp;
    RTC_savedtimeOut(41 downto 34) <= buf_tm_year;
    RTC_savedtimeOut(33 downto 29) <= buf_tm_mon; 
@@ -572,6 +589,7 @@ begin
    
       end if;
    end process;
+   end generate;
    
 
 end architecture;
