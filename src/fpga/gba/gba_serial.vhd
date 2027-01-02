@@ -69,7 +69,6 @@ architecture arch of gba_serial is
    type multi_phase_type is (
       MULTI_PHASE_IDLE,
       MULTI_PHASE_PARENT_TX,
-      MULTI_PHASE_PARENT_WAIT_CHILD_START,
       MULTI_PHASE_PARENT_RX,
       MULTI_PHASE_PARENT_COMPLETE_WAIT,
       MULTI_PHASE_CHILD_WAIT_PARENT_START,
@@ -466,8 +465,7 @@ begin
    -- soon as the parent word arrived, which in a 3/4-player chain makes the
    -- next child transmit on top of us; in 2p the child SO is unconnected.)
    multi_so_state <= '0' when ((multi_role_valid = '1' and multi_is_parent = '1' and
-                                (multi_phase = MULTI_PHASE_PARENT_WAIT_CHILD_START or
-                                 multi_phase = MULTI_PHASE_PARENT_RX or
+                                (multi_phase = MULTI_PHASE_PARENT_RX or
                                  multi_phase = MULTI_PHASE_PARENT_COMPLETE_WAIT)) or
                                (multi_role_valid = '1' and multi_is_parent = '0' and
                                 multi_active = '1' and
@@ -806,7 +804,7 @@ begin
                               multi_sd_out_r <= '1';
                               if (multi_phase = MULTI_PHASE_PARENT_TX) then
                                  REG_SIODATA32_READBACK <= pack_multi_slots(multi_tx_reg(15 downto 0), x"FFFF");
-                                 multi_phase <= MULTI_PHASE_PARENT_WAIT_CHILD_START;
+                                 multi_phase <= MULTI_PHASE_PARENT_COMPLETE_WAIT;
                                  multi_endcount <= 0;
                               else
                                  -- Keep listening for the words after ours,
@@ -818,32 +816,6 @@ begin
                            end if;
                         else
                            multi_cycles <= multi_cycles + 1;
-                        end if;
-                     end if;
-
-                  when MULTI_PHASE_PARENT_WAIT_CHILD_START =>
-                     if (sd_sync(1) = '0') then
-                        multi_slot     <= 1;
-                        multi_phase    <= MULTI_PHASE_PARENT_RX;
-                        multi_bitcount <= 0;
-                        multi_cycles   <= (others => '0');
-                        multi_rx_reg   <= (others => '1');
-                        multi_rx_first <= '1';
-                     elsif (new_exact_cycle = '1') then
-                        if (multi_endcount >= multi_endlimit) then
-                           multi_phase    <= MULTI_PHASE_IDLE;
-                           multi_error    <= '1';
-                           multi_id_valid           <= '0';
-                           multi_is_parent          <= '0';
-                           multi_role_valid         <= '0';
-                           multi_role_sample_parent <= '0';
-                           multi_role_stable        <= 0;
-                           multi_cycles   <= (others => '0');
-                           multi_rx_first <= '0';
-                           multi_endcount <= 0;
-                           multi_sd_out_r <= '1';
-                        else
-                           multi_endcount <= multi_endcount + 1;
                         end if;
                      end if;
 
@@ -972,9 +944,9 @@ begin
                      end if;
 
                   when MULTI_PHASE_PARENT_COMPLETE_WAIT =>
-                     -- Entered at the previous child's stop-bit midpoint. A
-                     -- start bit after a good stop is the next child (3/4
-                     -- player); otherwise the frame ends as on master.
+                     -- After our own word (slot 0) or a child's word, wait
+                     -- for the next start bit. A missing first child ends
+                     -- the frame normally, just like a missing later child.
                      if (multi_slot < 3 and multi_error = '0' and sd_sync(1) = '0') then
                         multi_slot     <= multi_slot + 1;
                         multi_phase    <= MULTI_PHASE_PARENT_RX;
